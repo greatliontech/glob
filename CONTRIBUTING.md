@@ -33,5 +33,6 @@ go test -run='^$' -fuzz='^FuzzQuoteExact$' -fuzztime=10s .
 - Avoid mutable package-level variables in production code.
 - Include differential tests (against `compileFallback` and `regexp` oracles)
   and regression tests for any compiler, matcher, or subtree-pruning change.
-- Use [Conventional Commits](https://www.conventionalcommits.org/) (`fix:`,
-  `feat:`, `docs:`, `test:`, `refactor:`, `chore:`).
+- Use [Conventional Commits](https://www.conventionalcommits.org/) (`fix:` and
+  `perf:` for patches, `feat:` for minor versions, `docs:`, `test:`,
+  `refactor:`, `chore:`).

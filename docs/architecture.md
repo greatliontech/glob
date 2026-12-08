@@ -10,15 +10,19 @@ Every `Compile` call validates the entire pattern upfront (UTF-8 validity,
 `MaxPatternBytes = 4096` byte budget, valid Unicode scalar separator, and full
 syntax) and compiles through five stages:
 
-1. **Parsing into a bounded AST (`compile.go`):** Parses literals, `?`, `*`,
+1. **Parsing into a flat AST arena (`compile.go`):** Parses literals, `?`, `*`,
    sorted and merged character classes `[...]` / `[!...]`, and arbitrarily
-   nested brace groups `{a,b}` without recursion depth amplification beyond the
-   source length.
+   nested brace groups `{a,b}` into a value-slice arena (`nodes []syntaxNode`
+   and `children []int32`, with a `nodeFlatSequence` fast path that skips
+   `children` allocations for ungrouped patterns) without recursion depth
+   amplification beyond the source length.
 2. **Specialization check (`specialize.go`):** Before constructing an NFA or
-   DFA, inspects simple non-brace, non-class shapes and lowers them directly to
+   DFA, inspects flat non-brace, non-class shapes and lowers them directly to
    constant-memory fast paths (`matcherLiteral`, `matcherAll`,
    `matcherSingleStar`, `matcherRecursiveSuffix`) when exact under the
-   configured separator and UTF-8 replacement decoding.
+   configured separator and UTF-8 replacement decoding, slicing literals,
+   prefixes, and suffixes directly from the pattern string when the pattern
+   contains no escapes.
 3. **Lexical DAG and 3-state component transducer (`compile.go`):** During
    parsing, only contiguous runs of exactly two unescaped stars are tokenized as
    `tokenGlobstarCandidate`, while single stars, runs of three or more stars
@@ -40,11 +44,14 @@ syntax) and compiles through five stages:
 5. **Bounded DFA construction with Thompson NFA fallback (`dfa.go`):** Computes
    disjoint Unicode rune equivalence classes (excluding surrogates and the
    separator, which occupies symbol `0`) and builds a deterministic subset
-   automaton using deterministic FNV-1a hash-bucketed state interning, capped
-   at `256` states and `65,536` transitions. Patterns within budget populate a
-   128-entry ASCII symbol table (`d.ascii`) and discard their NFA instructions.
-   Patterns exceeding budget keep the compacted NFA (`matcherProgram`) as an
-   exact fallback.
+   automaton using deterministic FNV-1a open-chained state interning, capped at
+   `256` states and `65,536` transitions. Patterns within budget populate a
+   128-entry ASCII symbol table (`d.ascii`), pre-multiply non-zero transition
+   targets by stride for multiplication-free stepping with an exact reciprocal
+   for final state lookup, and discard their NFA instructions. Patterns
+   exceeding budget keep the compacted NFA (`matcherProgram`) plus compact
+   compile-time opcode bitmasks (`epsilonMask`, `runeMask`, `boundaryMask`) as
+   an exact fallback.
 
 ## Execution Strategies & Allocation Guarantees
 
@@ -75,7 +82,8 @@ satisfies `Match(childPrefix + rel)`:
 - For `matcherDFA`, `computeDFASubtree` performs a reverse reachability fixed
   point at compile time over the DFA graph (distinguishing states that can reach
   an accepting state via a valid non-empty relative path without empty
-  segments). Runtime queries simply step `advanceDFA(childPrefix)` and index
+  segments). Runtime queries step `advanceDFA(childPrefix)` to a pre-multiplied
+  row offset, recover the final state via `d.strideRecip`, and index
   `d.subtree[state]`.
 - For `matcherProgram`, compile-time reverse reachability computes a bitset
   `p.subtree` of NFA states that can reach `accept` via a valid relative suffix,
