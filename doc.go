@@ -17,9 +17,15 @@
 //     configured separator outside a class remains structural
 //
 // A compiled [Pattern] is immutable and safe for concurrent use. [Pattern.Match]
-// and [Pattern.CanMatchInSubtree] perform no heap allocations. For an input of
-// N runes and source pattern of M runes, execution takes O(N*M) time and O(M)
-// working memory; for a fixed pattern, time is linear in the input length.
-// Compile patterns once and reuse them when matching multiple inputs or pruning
-// directory subtrees.
+// and [Pattern.CanMatchInSubtree] perform no heap allocations, and calling
+// either on a nil or zero-value [Pattern] returns false. For an input of N
+// runes and source pattern of M runes, execution takes O(N*M) time and O(M)
+// working memory. For a fixed pattern, time is linear in the input length.
+//
+// Use [Quote] to escape literal text before interpolating it into a top-level
+// pattern position (outside character classes "[...]"). Compile patterns once
+// and reuse them when matching multiple inputs or pruning directory subtrees.
+//
+// See docs/specs/glob.md for the formal contract and docs/architecture.md for
+// the compiler, bounded DFA, and Thompson NFA fallback design.
 package glob

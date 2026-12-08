@@ -21,7 +21,7 @@ const (
 // Directory-traversal callers pass "" for the root directory and a
 // separator-terminated prefix such as "a/b/" for a subdirectory (for "" and
 // any separator-terminated childPrefix, returning false also rules out
-// non-UTF-8 byte-string rel under GLOB-UNICODE-002); any childPrefix is
+// non-UTF-8 byte-string rel under GLOB-UNICODE-002). Any childPrefix is
 // accepted under the same definition. Calling CanMatchInSubtree on a nil or
 // zero-value Pattern returns false.
 func (p *Pattern) CanMatchInSubtree(childPrefix string) bool {
@@ -71,7 +71,7 @@ func canMatchSubtreeSingleStar(childPrefix, prefix, suffix string, sep rune) boo
 		return suffixAllowsNonSepPrefix(suffix, sep)
 	}
 
-	// afterPrefix contains at least one separator, which * cannot match; any
+	// afterPrefix contains at least one separator, which * cannot match, so any
 	// completion must align some non-empty prefix suffix[:k] with the suffix of
 	// afterPrefix so that afterPrefix[:len(afterPrefix)-k] precedes firstSep.
 	minK := len(afterPrefix) - firstSep

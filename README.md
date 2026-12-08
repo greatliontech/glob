@@ -30,9 +30,10 @@ var goFiles = glob.MustCompile("**/*.go")
 ```
 
 Compiled patterns are immutable and safe for concurrent use. `Match` and
-`CanMatchInSubtree` perform no heap allocations. For an input of `N` runes and
-source pattern of `M` runes, execution takes `O(N*M)` time and `O(M)` working
-memory; for a fixed pattern, time is linear in the input length.
+`CanMatchInSubtree` perform no heap allocations, and calling either on a nil or
+zero-value `Pattern` returns `false`. For an input of `N` runes and source
+pattern of `M` runes, execution takes `O(N*M)` time and `O(M)` working memory.
+For a fixed pattern, time is linear in the input length.
 
 When walking a directory hierarchy, use `CanMatchInSubtree` (`""` for the root
 directory, `"a/b/"` for a subdirectory) to prune entire directory subtrees that
@@ -42,6 +43,17 @@ cannot contain any matching relative file path:
 if !pattern.CanMatchInSubtree("vendor/") {
 	// Skip walking vendor/.
 }
+```
+
+Use `Quote` to escape literal text before interpolating it into a top-level
+pattern position (outside character classes `[...]`, where `-` and `!` are also
+special). `Quote` preserves raw bytes (never expanding invalid UTF-8 to
+`U+FFFD`), returns at most `2*len(s)` bytes, and does not allocate when `s`
+contains no pattern metacharacters:
+
+```go
+prefix := glob.Quote(userDir)
+pattern, err := glob.Compile(prefix + "/**/*.go")
 ```
 
 ## Compared With Go Regexp
@@ -84,7 +96,7 @@ The equivalent regexp sources and all benchmark inputs are in
 | `[a-z]` | One rune in an inclusive range |
 | `[!a-z]` | One rune outside the class |
 | `**` | Zero or more complete components when it forms a complete component |
-| `{go,mod}` | One alternative; groups may be nested and may span components |
+| `{go,mod}` | One alternative (groups may be nested and may span components) |
 | `\` | Quote the next pattern rune, except that an escaped configured separator outside a class remains structural |
 
 Matching always consumes the entire input. Ordinary wildcards never consume
@@ -122,8 +134,11 @@ fmt.Println(hosts.Match("api.eu.example.com")) // true
 The configured separator applies to both the pattern and input. Outside a
 character class, an escaped configured separator is always structural. Escaping
 is required where the separator would otherwise act as pattern syntax at that
-position. Callers matching native filesystem paths must choose a separator and
-convert paths themselves; the package deliberately does not infer
+position. For native Windows paths, either normalize inputs with
+`filepath.ToSlash` and use the default `/` separator, or pass
+`WithSeparator('\\')` and escape backslashes as `\\` in patterns (for example,
+`a\\**\\*.go`). Callers matching native filesystem paths must choose a separator
+and convert paths themselves because the package deliberately does not infer
 `os.PathSeparator`.
 
 ## Errors And Limits
@@ -148,11 +163,18 @@ decoding, so each invalid byte is treated as `U+FFFD`.
   construct when matching at arbitrary component depth.
 - Audit semantics before replacing another glob implementation. This package
   accepts empty patterns, treats `^` as a class literal rather than negation,
-  matches dot-prefixed components normally, and supports braces and globstar;
-  those choices commonly differ from `path/filepath.Match`, shells, and watcher
+  matches dot-prefixed components normally, and supports braces and globstar.
+  Those choices commonly differ from `path/filepath.Match`, shells, and watcher
   protocols.
-- Do not concatenate literal user text into a pattern without escaping it for
-  the pattern position where it will appear.
+- Use `glob.Quote` rather than raw string concatenation when interpolating
+  literal user text into a top-level pattern position.
+
+## Documentation
+
+- [Formal specification](docs/specs/glob.md)
+- [Architecture and execution strategies](docs/architecture.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
 
 ## License
 

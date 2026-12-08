@@ -63,3 +63,15 @@ func ExamplePattern_CanMatchInSubtree() {
 	// "internal/net/": true
 	// "vendor/": false
 }
+
+func ExampleQuote() {
+	literal := glob.Quote("report[2026]/*.csv")
+	pattern := glob.MustCompile("exports/" + literal)
+
+	fmt.Println(pattern.Match("exports/report[2026]/*.csv"))
+	fmt.Println(pattern.Match("exports/report2/data.csv"))
+
+	// Output:
+	// true
+	// false
+}

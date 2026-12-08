@@ -1,0 +1,10 @@
+# Local mutation-testing, benchmark, and fuzz artifacts
+.gomutant/
+benchmarks/
+**/testdata/fuzz/
+
+# Build, test, and profile outputs
+*.test
+*.out
+*.prof
+*.pprof
