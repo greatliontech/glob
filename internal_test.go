@@ -30,7 +30,9 @@ func assertProgramInvariants(t testing.TB, p *Pattern) {
 		t.Fatalf("program has %d states, bound is %d", len(p.program), maxProgramStates)
 	}
 	for pc, in := range p.program {
-		for _, target := range epsilonTargets(in) {
+		targets, n := epsilonTargets(in)
+		for i := range n {
+			target := targets[i]
 			if target <= pc {
 				t.Fatalf("epsilon edge %d -> %d is not forward", pc, target)
 			}
@@ -48,9 +50,9 @@ func TestClosureFollowsNewlyActivatedStates(t *testing.T) {
 	program[65] = instruction{op: opJump, out: 66}
 
 	p := &Pattern{program: program, words: 2}
-	var states stateSet
+	states := make(stateBits, 2)
 	states.add(0)
-	p.close(&states)
+	p.close(states)
 	for _, pc := range []uint16{0, 1, 2, 65, 66} {
 		if !states.has(pc) {
 			t.Errorf("closure omitted state %d", pc)
@@ -60,19 +62,24 @@ func TestClosureFollowsNewlyActivatedStates(t *testing.T) {
 
 func TestMatchDoesNotMutatePattern(t *testing.T) {
 	for _, tt := range []struct {
-		pattern string
-		inputs  []string
+		pattern  string
+		wantKind matcherKind
+		inputs   []string
 	}{
-		{"src/main.go", []string{"src/main.go", "src/main.rs"}},
-		{"*", []string{"name", "path/name"}},
-		{"**", []string{"", "path/name"}},
-		{"**/*.go", []string{"path/main.go", "path/main.rs"}},
-		{"{cmd,internal}/**/*.{go,mod}", []string{"internal/a/go.mod", "other/a.go"}},
+		{"src/main.go", matcherLiteral, []string{"src/main.go", "src/main.rs"}},
+		{"*", matcherSingleStar, []string{"name", "path/name"}},
+		{"**", matcherAll, []string{"", "path/name"}},
+		{"**/*.go", matcherRecursiveSuffix, []string{"path/main.go", "path/main.rs"}},
+		{"{cmd,internal}/**/*.{go,mod}", matcherDFA, []string{"internal/a/go.mod", "other/a.go"}},
+		{strings.Repeat("{,a}", maxDFAStates) + "b", matcherProgram, []string{strings.Repeat("a", maxDFAStates) + "b", "c/"}},
 	} {
 		t.Run(tt.pattern, func(t *testing.T) {
 			p, err := Compile(tt.pattern)
 			if err != nil {
 				t.Fatalf("Compile(%q): %v", tt.pattern, err)
+			}
+			if p.kind != tt.wantKind {
+				t.Fatalf("Compile(%q) kind = %v, want %v", tt.pattern, p.kind, tt.wantKind)
 			}
 			want, err := Compile(tt.pattern)
 			if err != nil {
@@ -216,7 +223,7 @@ func TestDeterminizationLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	full := determinize(p, defaultDFALimits)
+	full := determinize(p, defaultDFALimits())
 	if full == nil {
 		t.Fatal("representative pattern did not determinize")
 	}
@@ -229,6 +236,14 @@ func TestDeterminizationLimits(t *testing.T) {
 	}
 	if determinize(p, dfaLimits{states: exact.states, transitions: exact.transitions - 1}) != nil {
 		t.Fatal("determinization exceeded transition limit")
+	}
+	// Dead transitions must map directly to state 0 (so DFA early-exit works
+	// without allocating a non-zero sink state).
+	if full.accept[0] || full.subtree[0] {
+		t.Fatal("dead DFA state 0 must not accept or match subtrees")
+	}
+	if next := full.transitions[int(full.start)*int(full.stride)+int(full.ascii['z'])]; next != 0 {
+		t.Fatalf("dead transition on 'z' mapped to state %d, want 0", next)
 	}
 
 	pattern := strings.Repeat("{,a}", maxDFAStates) + "b"
@@ -245,6 +260,112 @@ func TestDeterminizationLimits(t *testing.T) {
 	if !selected.CanMatchInSubtree("") || !selected.CanMatchInSubtree("aaa") || selected.CanMatchInSubtree("c/") {
 		t.Fatal("program fallback CanMatchInSubtree gave wrong verdict")
 	}
+}
+
+func TestCharacterClassBinarySearchMatchesLinear(t *testing.T) {
+	// Exercise >16 normalized ranges (both positive and negated, with single-rune
+	// and multi-rune intervals separated by gaps so normalization keeps them disjoint).
+	patterns := []string{
+		"[a-bd-eg-hj-km-np-qs-tv-w0-13-46-79A-BD-EG-HJ-KM-NP-QS-TV-W]",
+		"[!a-bd-eg-hj-km-np-qs-tv-w0-13-46-79A-BD-EG-HJ-KM-NP-QS-TV-W]",
+	}
+	for _, pat := range patterns {
+		p, err := compileFallback(pat, defaultSeparator)
+		if err != nil {
+			t.Fatalf("compileFallback(%q): %v", pat, err)
+		}
+		if len(p.classes) != 1 || len(p.classes[0].ranges) <= 16 {
+			t.Fatalf("compileFallback(%q): expected >16 normalized ranges, got %d", pat, len(p.classes[0].ranges))
+		}
+		class := p.classes[0]
+		for r := rune(0); r < 128; r++ {
+			linear := false
+			for _, interval := range class.ranges {
+				if r >= interval.lo && r <= interval.hi {
+					linear = true
+					break
+				}
+			}
+			want := linear != class.negated
+			if got := class.matches(r); got != want {
+				t.Fatalf("%q class.matches(%q) = %v, linear = %v", pat, r, got, want)
+			}
+		}
+		for _, r := range []rune{'λ', utf8.MaxRune} {
+			want := class.negated
+			if got := class.matches(r); got != want {
+				t.Fatalf("%q class.matches(%q) = %v, want %v", pat, r, got, want)
+			}
+		}
+	}
+}
+
+func TestProgramFallbackSubtreeOracle(t *testing.T) {
+	// Force matcherProgram by compiling via compileFallback on non-trivial patterns
+	// and checking CanMatchInSubtree against brute-force oracle for both '/' and '.'.
+	for _, sep := range []rune{'/', '.'} {
+		sepStr := string(sep)
+		alphabet := []rune{'a', 'b', sep}
+		var validRels []string
+		forEachRuneString(alphabet, 4, func(s string) {
+			if isValidSubtreeRel(s, sep) {
+				validRels = append(validRels, s)
+			}
+		})
+		for _, pat := range []string{"a" + sepStr + "**" + sepStr + "b", "{a,b}" + sepStr + "*", "[!a]" + sepStr + "b"} {
+			p, err := compileFallback(pat, sep)
+			if err != nil {
+				t.Fatalf("compileFallback(%q, %q): %v", pat, sep, err)
+			}
+			forEachRuneString(alphabet, 3, func(prefix string) {
+				want := false
+				for _, rel := range validRels {
+					if p.Match(prefix + rel) {
+						want = true
+						break
+					}
+				}
+				if got := p.CanMatchInSubtree(prefix); got != want {
+					t.Fatalf("fallback(%q, %q).CanMatchInSubtree(%q) = %v, oracle = %v", pat, sep, prefix, got, want)
+				}
+			})
+		}
+	}
+}
+
+func forEachRuneString(alphabet []rune, max int, fn func(string)) {
+	var runes []rune
+	var visit func(int)
+	visit = func(remaining int) {
+		fn(string(runes))
+		if remaining == 0 {
+			return
+		}
+		for _, r := range alphabet {
+			runes = append(runes, r)
+			visit(remaining - 1)
+			runes = runes[:len(runes)-1]
+		}
+	}
+	visit(max)
+}
+
+func isValidSubtreeRel(rel string, sep rune) bool {
+	if rel == "" {
+		return false
+	}
+	prevSep := true
+	for _, r := range rel {
+		if r == sep {
+			if prevSep {
+				return false
+			}
+			prevSep = true
+		} else {
+			prevSep = false
+		}
+	}
+	return !prevSep
 }
 
 func forEachByteString(alphabet []byte, max int, fn func(string)) {
@@ -296,11 +417,25 @@ func FuzzExecutionStrategiesMatch(f *testing.F) {
 		if optimizedErr != nil {
 			return
 		}
-		if got, want := optimized.Match(input), fallback.matchProgram(input); got != want {
-			t.Fatalf("Compile(%q, %q).Match(%q) = %v, fallback = %v", pattern, separator, input, got, want)
+		gotMatch, wantMatch := optimized.Match(input), fallback.matchProgram(input)
+		if gotMatch != wantMatch {
+			t.Fatalf("Compile(%q, %q).Match(%q) = %v, fallback = %v", pattern, separator, input, gotMatch, wantMatch)
 		}
 		if got, want := optimized.CanMatchInSubtree(input), fallback.canMatchSubtreeProgram(input); got != want {
 			t.Fatalf("Compile(%q, %q).CanMatchInSubtree(%q) = %v, fallback = %v", pattern, separator, input, got, want)
+		}
+		// Soundness check: if input matches, every prefix whose remainder is a valid
+		// non-empty relative path (no empty segments) must return true from CanMatchInSubtree.
+		if gotMatch {
+			for i := range input {
+				rel := input[i:]
+				if utf8.ValidString(rel) && isValidSubtreeRel(rel, separator) {
+					if !optimized.CanMatchInSubtree(input[:i]) {
+						t.Fatalf("Compile(%q, %q).Match(%q) = true, but CanMatchInSubtree(%q) = false (rel=%q)",
+							pattern, separator, input, input[:i], rel)
+					}
+				}
+			}
 		}
 	})
 }

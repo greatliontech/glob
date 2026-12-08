@@ -22,8 +22,8 @@ const (
 // separator-terminated prefix such as "a/b/" for a subdirectory (for "" and
 // any separator-terminated childPrefix, returning false also rules out
 // non-UTF-8 byte-string rel under GLOB-UNICODE-002); any childPrefix is
-// accepted under the same definition. Calling CanMatchInSubtree on a nil
-// Pattern returns false.
+// accepted under the same definition. Calling CanMatchInSubtree on a nil or
+// zero-value Pattern returns false.
 func (p *Pattern) CanMatchInSubtree(childPrefix string) bool {
 	if p == nil {
 		return false
@@ -88,6 +88,9 @@ func canMatchSubtreeSingleStar(childPrefix, prefix, suffix string, sep rune) boo
 }
 
 func suffixAllowsNonSepPrefix(suffix string, sep rune) bool {
+	if suffix == "" {
+		return true
+	}
 	last, _ := utf8.DecodeLastRuneInString(suffix)
 	return last != sep && !hasConsecutiveSeparators(suffix, sep)
 }
@@ -123,32 +126,28 @@ func hasConsecutiveSeparators(s string, sep rune) bool {
 }
 
 func (p *Pattern) canMatchSubtreeDFA(childPrefix string) bool {
-	d := p.dfa
-	state := d.start
-	stride := int(d.stride)
-	for _, r := range childPrefix {
-		var symbol uint16
-		if r == p.separator {
-			symbol = 0
-		} else if r < utf8.RuneSelf {
-			symbol = d.ascii[r]
-		} else {
-			symbol = d.symbol(r)
-		}
-		state = d.transitions[int(state)*stride+int(symbol)]
-		if state == 0 {
-			return false
-		}
-	}
-	return d.subtree[state]
+	return p.dfa.subtree[p.advanceDFA(childPrefix)]
 }
 
 func (p *Pattern) canMatchSubtreeProgram(childPrefix string) bool {
 	if len(p.program) == 0 {
 		return false
 	}
-	var a, b stateSet
-	current, next := &a, &b
+	words := int(p.words)
+	switch {
+	case words <= 8:
+		var a, b [8]uint64
+		return p.canMatchSubtreeProgramBuf(childPrefix, a[:words], b[:words])
+	case words <= 64:
+		var a, b [64]uint64
+		return p.canMatchSubtreeProgramBuf(childPrefix, a[:words], b[:words])
+	default:
+		var a, b [maxStateWords]uint64
+		return p.canMatchSubtreeProgramBuf(childPrefix, a[:words], b[:words])
+	}
+}
+
+func (p *Pattern) canMatchSubtreeProgramBuf(childPrefix string, current, next stateBits) bool {
 	current.add(p.start)
 	p.close(current)
 
@@ -157,11 +156,11 @@ func (p *Pattern) canMatchSubtreeProgram(childPrefix string) bool {
 	for _, r := range childPrefix {
 		p.step(current, next, r == p.separator, r)
 		current, next = next, current
-		if p.empty(current) {
+		if current.empty() {
 			return false
 		}
 	}
-	for w := uint16(0); w < p.words; w++ {
+	for w := range len(current) {
 		if current[w]&p.subtree[w] != 0 {
 			return true
 		}
@@ -249,7 +248,9 @@ func computeProgramSubtree(p *Pattern) []uint64 {
 	}
 
 	for pc, in := range p.program {
-		for _, eps := range epsilonTargets(in) {
+		targets, nt := epsilonTargets(in)
+		for i := range nt {
+			eps := targets[i]
 			for phase := range 3 {
 				addForwardEdge(3*pc+phase, 3*eps+phase)
 			}
@@ -327,7 +328,7 @@ func countNonSeparatorScalars(lo, hi, sep rune) int64 {
 	if sLo <= sHi {
 		total -= int64(sHi) - int64(sLo) + 1
 	}
-	if sep > lo && sep < hi {
+	if sep >= lo && sep <= hi {
 		total--
 	}
 	return total

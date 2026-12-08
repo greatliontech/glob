@@ -48,14 +48,27 @@ type characterClass struct {
 
 func (c characterClass) matches(r rune) bool {
 	found := false
-	for _, v := range c.ranges {
-		if r < v.lo {
-			break
+	if len(c.ranges) <= 16 {
+		for _, v := range c.ranges {
+			if r < v.lo {
+				break
+			}
+			if r <= v.hi {
+				found = true
+				break
+			}
 		}
-		if r <= v.hi {
-			found = true
-			break
+	} else {
+		lo, hi := 0, len(c.ranges)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if r <= c.ranges[mid].hi {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
 		}
+		found = lo < len(c.ranges) && r >= c.ranges[lo].lo
 	}
 	return found != c.negated
 }
@@ -118,7 +131,7 @@ func compilePattern(pattern string, separator rune, allowSpecialization bool) (*
 		classes:   p.classes,
 	}
 	if allowSpecialization {
-		if dfa := determinize(compiled, defaultDFALimits); dfa != nil {
+		if dfa := determinize(compiled, defaultDFALimits()); dfa != nil {
 			return &Pattern{
 				source:    pattern,
 				separator: separator,
@@ -590,7 +603,87 @@ func compileProgram(lex []lexInstruction, lexStart int) ([]instruction, int, int
 	if len(program) > maxProgramStates {
 		panic("glob: compiler exceeded proved program bound")
 	}
-	return orderByEpsilon(program, product(lexStart, componentEmpty), accept)
+	compacted, start, accept := pruneAndCompact(program, product(lexStart, componentEmpty), accept)
+	return orderByEpsilon(compacted, start, accept)
+}
+
+// pruneAndCompact contracts opJump chains and drops states unreachable from
+// start before topological ordering, reducing NFA state counts (often 3x-6x on
+// patterns without separators or globstars) while preserving exact semantics.
+func pruneAndCompact(program []instruction, start, accept int) ([]instruction, int, int) {
+	resolved := make([]int, len(program))
+	for i := range resolved {
+		resolved[i] = -1
+	}
+	var chain []int
+	resolve := func(pc int) int {
+		cur := pc
+		chain = chain[:0]
+		for {
+			if r := resolved[cur]; r >= 0 {
+				for _, node := range chain {
+					resolved[node] = r
+				}
+				return r
+			}
+			if program[cur].op != opJump {
+				resolved[cur] = cur
+				for _, node := range chain {
+					resolved[node] = cur
+				}
+				return cur
+			}
+			chain = append(chain, cur)
+			cur = int(program[cur].out)
+		}
+	}
+
+	start = resolve(start)
+	accept = resolve(accept)
+
+	reachable := make([]bool, len(program))
+	queue := make([]int, 0, min(len(program), 64))
+	visit := func(pc int) {
+		pc = resolve(pc)
+		if !reachable[pc] {
+			reachable[pc] = true
+			queue = append(queue, pc)
+		}
+	}
+	visit(start)
+	for head := 0; head < len(queue); head++ {
+		pc := queue[head]
+		in := program[pc]
+		switch in.op {
+		case opLiteral, opAny, opClass, opBoundary, opStar, opGlobstarBody:
+			visit(int(in.out))
+		case opSplit, opGlobstarStart:
+			visit(int(in.out))
+			visit(int(in.alt))
+		}
+	}
+	if !reachable[accept] {
+		reachable[accept] = true
+		queue = append(queue, accept)
+	}
+
+	remap := make([]uint16, len(program))
+	compacted := make([]instruction, len(queue))
+	for i, old := range queue {
+		remap[old] = checkedIndex(i)
+	}
+	for i, old := range queue {
+		in := program[old]
+		switch in.op {
+		case opLiteral, opAny, opClass, opBoundary, opStar, opGlobstarBody:
+			in.out = remap[resolve(int(in.out))]
+		case opSplit, opGlobstarStart:
+			in.out = remap[resolve(int(in.out))]
+			in.alt = remap[resolve(int(in.alt))]
+		}
+		compacted[i] = in
+	}
+	return compacted, int(remap[start]), int(remap[accept])
 }
 
 type semanticAppend struct {
@@ -643,8 +736,9 @@ func checkedIndex(i int) uint16 {
 func orderByEpsilon(program []instruction, start, accept int) ([]instruction, int, int) {
 	indegree := make([]int, len(program))
 	for _, in := range program {
-		for _, target := range epsilonTargets(in) {
-			indegree[target]++
+		targets, n := epsilonTargets(in)
+		for i := range n {
+			indegree[targets[i]]++
 		}
 	}
 	queue := make([]int, 0, len(program))
@@ -654,11 +748,12 @@ func orderByEpsilon(program []instruction, start, accept int) ([]instruction, in
 		}
 	}
 	order := make([]int, 0, len(program))
-	for len(queue) > 0 {
-		pc := queue[0]
-		queue = queue[1:]
+	for head := 0; head < len(queue); head++ {
+		pc := queue[head]
 		order = append(order, pc)
-		for _, target := range epsilonTargets(program[pc]) {
+		targets, n := epsilonTargets(program[pc])
+		for i := range n {
+			target := targets[i]
 			indegree[target]--
 			if indegree[target] == 0 {
 				queue = append(queue, target)
@@ -688,13 +783,13 @@ func orderByEpsilon(program []instruction, start, accept int) ([]instruction, in
 	return ordered, int(remap[start]), int(remap[accept])
 }
 
-func epsilonTargets(in instruction) []int {
+func epsilonTargets(in instruction) ([2]int, int) {
 	switch in.op {
 	case opJump, opStar, opGlobstarStart, opGlobstarBody:
-		return []int{int(in.out)}
+		return [2]int{int(in.out)}, 1
 	case opSplit:
-		return []int{int(in.out), int(in.alt)}
+		return [2]int{int(in.out), int(in.alt)}, 2
 	default:
-		return nil
+		return [2]int{}, 0
 	}
 }

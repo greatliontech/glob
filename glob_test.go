@@ -130,8 +130,34 @@ func TestMatchSemantics(t *testing.T) {
 		{"**a", "x/a", false},
 		{"a/{,x}**/b", "a/y/z/b", true},
 		{"a/{,x}**/b", "a/xy/z/b", true},
+		{"a/{x,y}**/b", "a/x/z/b", false},
+		{"a/{x,y}**/b", "a/xy/b", true},
 		{"a/**{,x}/b", "a/y/z/b", true},
+		{"a/**{x,y}/b", "a/z/x/b", false},
+		{"a/**{x,y}/b", "a/zx/b", true},
+		{"**{**,x}", "a/b", false},
 		{"a/*{*,x}/b", "a/y/z/b", false},
+		// Character class edge cases.
+		{"[!]]", "]", false},
+		{"[!]]", "a", true},
+		{"[,-0]", ".", true},
+		{"[,-0]", "/", false},
+		{"[!a-c]", "/", false},
+		{`[a\-z]`, "-", true},
+		{`[a\-z]`, "b", false},
+		{`[\]]`, "]", true},
+		{`[\--a]`, ".", true},
+		{"[!-a]", "-", false},
+		{"[!-a]", "b", true},
+		{"[!a-]", "-", false},
+		{"[!a-]", "b", true},
+		{"{[}],a}", "}", true},
+		{"{[,],a}", ",", true},
+		// Unsupported regexp/extglob syntax is treated literally (GLOB-SYNTAX-009).
+		{"(a)+b|c$", "(a)+b|c$", true},
+		{"(a)+b|c$", "ab", false},
+		// Valid 3-byte U+FFFD literal in pattern.
+		{string(utf8.RuneError), string(utf8.RuneError), true},
 	}
 
 	for _, tt := range tests {
@@ -165,6 +191,12 @@ func TestConfiguredSeparators(t *testing.T) {
 		{':', "a:*", "a:b:c", false},
 		{':', "a:**", "a:b:c", true},
 		{'\\', `a\\*`, `a\b`, true},
+		{'\\', `a\\*`, `a\b\c`, false},
+		{'\\', `**\\*.go`, `a\b\main.go`, true},
+		{'\\', `a\\**\\b`, `a\b`, true},
+		{'\\', `a\\**\\b`, `a\x\y\b`, true},
+		{'\\', `[\a]`, "a", true},
+		{'\\', `{a\\b,c}`, `a\b`, true},
 		{'*', `a\*b`, "a*b", true},
 		{'*', "a*b", "axb", true},
 		{'?', `a\?b`, "a?b", true},
@@ -181,6 +213,11 @@ func TestConfiguredSeparators(t *testing.T) {
 		{'!', "[!a]", "b", true},
 		{'.', "a/b", "a/b", true},
 		{0, "a\x00b", "a\x00b", true},
+		// Unicode noncharacters are valid Unicode scalar values (GLOB-PATH-002).
+		{'\ufdd0', "a\ufdd0*", "a\ufdd0b", true},
+		{'\ufdd0', "a\ufdd0*", "a\ufdd0b\ufdd0c", false},
+		{'\ufffe', "a\ufffe**\ufffeb", "a\ufffex\ufffeb", true},
+		{'\uffff', "*", "a\uffffb", false},
 		{utf8.RuneError, "a�b", string([]byte{'a', 0xff, 'b'}), true},
 	}
 	for _, tt := range tests {
@@ -200,18 +237,31 @@ func TestCompileErrors(t *testing.T) {
 	t.Parallel()
 	tests := []string{
 		"[/]",
+		`[\/]`,
+		"[a-/]",
+		"[/-z]",
 		"[z-a]",
 		"[a-b-c]",
 		"[----]",
+		"[---a]",
 		"{a}",
 		"{a,b",
+		"{{a,b},c",
+		"{a,{b}}",
+		"{a,b}}",
 		`a\`,
+		`[a\`,
 		"[",
 		"[]",
+		"[!",
+		"[!]",
+		`[\]`,
 		"[a",
 		"[a--b]",
 		"[a---]",
 		"}",
+		string([]byte{0xed, 0xa0, 0x80}), // UTF-8 encoded surrogate
+		string([]byte{0xc0, 0xaf}),       // overlong UTF-8
 	}
 	for _, pattern := range tests {
 		t.Run(pattern, func(t *testing.T) {
@@ -219,6 +269,10 @@ func TestCompileErrors(t *testing.T) {
 				t.Fatalf("Compile(%q) succeeded", pattern)
 			}
 		})
+	}
+
+	if _, err := glob.Compile(`[\\]`, glob.WithSeparator('\\')); err == nil {
+		t.Error("Compile accepted explicit backslash separator in class")
 	}
 
 	invalid := string([]byte{'a', 0xff})
@@ -288,6 +342,111 @@ func TestInvalidUTF8Input(t *testing.T) {
 	if !glob.MustCompile("??").Match(string([]byte{0xc0, 0xaf})) {
 		t.Fatal("?? did not match two invalid bytes")
 	}
+	// Verify invalid UTF-8 inputs across all six execution strategies.
+	badPath := string([]byte{'a', 0xff, 'b'})
+	if glob.MustCompile("ab").Match(badPath) {
+		t.Fatal("literal matcher matched invalid UTF-8 input")
+	}
+	if !glob.MustCompile("**").Match(badPath) {
+		t.Fatal("all matcher rejected invalid UTF-8 input")
+	}
+	if !glob.MustCompile("a*b").Match(badPath) {
+		t.Fatal("single-star matcher rejected invalid UTF-8 input")
+	}
+	if !glob.MustCompile("**/*.go").Match(string([]byte{'d', '/', 0xff, '.', 'g', 'o'})) {
+		t.Fatal("recursive-suffix matcher rejected invalid UTF-8 input")
+	}
+	if !glob.MustCompile("a[\ufffd]b").Match(badPath) {
+		t.Fatal("DFA matcher rejected invalid UTF-8 matching U+FFFD class")
+	}
+	fallbackPat := strings.Repeat("{,a}", 256) + "\ufffd"
+	if !glob.MustCompile(fallbackPat).Match("a" + invalid) {
+		t.Fatal("program fallback rejected invalid UTF-8 matching U+FFFD")
+	}
+}
+
+func TestPatternStringAndNilZero(t *testing.T) {
+	t.Parallel()
+	var nilPattern *glob.Pattern
+	if nilPattern.Match("") || nilPattern.Match("a") || nilPattern.CanMatchInSubtree("") || nilPattern.String() != "" {
+		t.Fatal("nil Pattern did not behave safely as empty no-match")
+	}
+	var zeroPattern glob.Pattern
+	if zeroPattern.Match("") || zeroPattern.Match("a") || zeroPattern.CanMatchInSubtree("") || zeroPattern.String() != "" {
+		t.Fatal("zero-value Pattern did not behave safely as empty no-match")
+	}
+	patterns := []string{
+		"",
+		"src/main.go",
+		"*",
+		"**",
+		"**/*.go",
+		"{cmd,internal}/**/*.{go,mod}",
+		strings.Repeat("{,a}", 256) + "b",
+	}
+	for _, pat := range patterns {
+		p := glob.MustCompile(pat)
+		if got := p.String(); got != pat {
+			t.Errorf("Compile(%q).String() = %q, want %q", pat, got, pat)
+		}
+	}
+}
+
+func TestCompileErrorFormatting(t *testing.T) {
+	t.Parallel()
+	var nilErr *glob.CompileError
+	if got := nilErr.Error(); got == "" {
+		t.Fatal("nil (*CompileError).Error() returned empty string")
+	}
+
+	_, err := glob.Compile("a", glob.WithSeparator(0xd800))
+	var ce *glob.CompileError
+	if !errors.As(err, &ce) || ce.Offset != -1 {
+		t.Fatalf("invalid option err = %#v, want *CompileError with Offset -1", err)
+	}
+	if msg := ce.Error(); strings.Contains(msg, "at byte") || !strings.Contains(msg, ce.Message) {
+		t.Fatalf("Offset < 0 Error() = %q, want message without byte offset", msg)
+	}
+
+	_, err = glob.Compile("abc[z-a]")
+	if !errors.As(err, &ce) || ce.Offset < 0 {
+		t.Fatalf("syntax err = %#v, want *CompileError with Offset >= 0", err)
+	}
+	if msg := ce.Error(); !strings.Contains(msg, "at byte") || !strings.Contains(msg, ce.Message) {
+		t.Fatalf("Offset >= 0 Error() = %q, want message with byte offset and message", msg)
+	}
+}
+
+func TestAdversarialComplexityBounds(t *testing.T) {
+	t.Parallel()
+	largeMiss := strings.Repeat("a/", 1024) + "z"
+	cases := []struct {
+		name    string
+		pattern string
+		match   string
+		miss    string
+	}{
+		{"globstar-chain", "a/**/**/**/**/**/b", "a/x/y/z/b", largeMiss},
+		{"star-backtrack", "*a*a*a*a*a*a*b", "aaaaaab", strings.Repeat("a", 4096)},
+		{"optional-repeat-1023", strings.Repeat("{,a}", 1023) + "b", strings.Repeat("a", 1023) + "b", strings.Repeat("a", 4096)},
+		{"brace-ambiguity", strings.Repeat("{a,aa}", 40) + "b", strings.Repeat("a", 60) + "b", strings.Repeat("a", 2048)},
+		{"class-chain", strings.Repeat("[a-z]", 800), strings.Repeat("x", 800), strings.Repeat("x", 799) + "0"},
+		{"brace-fanout", strings.Repeat("{a,b}", 20), strings.Repeat("ab", 10), largeMiss},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := glob.Compile(tc.pattern)
+			if err != nil {
+				t.Fatalf("Compile(%s): %v", tc.name, err)
+			}
+			if !p.Match(tc.match) {
+				t.Fatalf("Match(%s, matching) = false, want true", tc.name)
+			}
+			if tc.miss != "" && p.Match(tc.miss) {
+				t.Fatalf("Match(%s, non-matching) = true, want false", tc.name)
+			}
+		})
+	}
 }
 
 func TestAgainstRegexpOracle(t *testing.T) {
@@ -339,6 +498,8 @@ func TestMatchAllocations(t *testing.T) {
 		{"**/*.go", "a/b/main.sum"},
 		{"{cmd,internal}/**/*.{go,mod}", "internal/a/main.go"},
 		{strings.Repeat("{,a}", 256) + "b", strings.Repeat("a", 256) + "b"},
+		// Exercises the largest (>64-word) fallback stack tier with 0 heap allocs.
+		{strings.Repeat("{,a}", 1023) + "b", "ab"},
 	}
 	for _, tt := range patterns {
 		p := glob.MustCompile(tt.pattern)

@@ -121,3 +121,50 @@ func BenchmarkMatchParallel(b *testing.B) {
 		})
 	})
 }
+
+func BenchmarkCanMatchInSubtree(b *testing.B) {
+	cases := []struct {
+		name    string
+		pattern string
+		prefix  string
+		want    bool
+	}{
+		{"literal/hit", "src/main.go", "src/", true},
+		{"literal/miss", "src/main.go", "pkg/", false},
+		{"recursive-extension/hit", "**/*.go", "internal/net/http/", true},
+		{"alternatives/hit", "{cmd,internal}/**/*.{go,mod}", "internal/net/", true},
+		{"alternatives/miss", "{cmd,internal}/**/*.{go,mod}", "vendor/net/", false},
+	}
+	for _, bc := range cases {
+		b.Run(bc.name, func(b *testing.B) {
+			p := glob.MustCompile(bc.pattern)
+			if got := p.CanMatchInSubtree(bc.prefix); got != bc.want {
+				b.Fatalf("CanMatchInSubtree(%q) = %v, want %v", bc.prefix, got, bc.want)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(bc.prefix)))
+			for b.Loop() {
+				matchSink = p.CanMatchInSubtree(bc.prefix)
+			}
+		})
+	}
+}
+
+func BenchmarkQuote(b *testing.B) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"plain", "internal/net/http/server.go"},
+		{"metachars", "src/[a-z]/{foo,bar}/*.go"},
+	}
+	for _, bc := range cases {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(bc.input)))
+			for b.Loop() {
+				quoteSink = glob.Quote(bc.input)
+			}
+		})
+	}
+}

@@ -8,24 +8,35 @@ import (
 
 const maxStateWords = (maxProgramStates + 63) / 64
 
-type stateSet [maxStateWords]uint64
+type stateBits []uint64
 
-func (s *stateSet) add(pc uint16) {
+func (s stateBits) add(pc uint16) {
 	s[pc>>6] |= uint64(1) << (pc & 63)
 }
 
-func (s *stateSet) has(pc uint16) bool {
+func (s stateBits) has(pc uint16) bool {
 	return s[pc>>6]&(uint64(1)<<(pc&63)) != 0
 }
 
-func (s *stateSet) clear(words uint16) {
-	for i := uint16(0); i < words; i++ {
-		s[i] = 0
-	}
+func (s stateBits) clear() {
+	clear(s)
 }
 
-// Match reports whether input matches the complete pattern.
+func (s stateBits) empty() bool {
+	for _, w := range s {
+		if w != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Match reports whether input matches the complete pattern. Calling Match on a
+// nil or zero-value Pattern returns false.
 func (p *Pattern) Match(input string) bool {
+	if p == nil {
+		return false
+	}
 	switch p.kind {
 	case matcherLiteral:
 		return input == p.prefix
@@ -34,7 +45,7 @@ func (p *Pattern) Match(input string) bool {
 	case matcherSingleStar:
 		return matchSingleStar(input, p.prefix, p.suffix, p.separator)
 	case matcherRecursiveSuffix:
-		return len(input) >= len(p.suffix) && strings.HasSuffix(input, p.suffix)
+		return strings.HasSuffix(input, p.suffix)
 	case matcherDFA:
 		return p.matchDFA(input)
 	default:
@@ -42,30 +53,58 @@ func (p *Pattern) Match(input string) bool {
 	}
 }
 
-func (p *Pattern) matchDFA(input string) bool {
+func (p *Pattern) advanceDFA(input string) uint16 {
 	d := p.dfa
 	state := d.start
 	stride := int(d.stride)
-	for _, r := range input {
+	for i := 0; i < len(input); {
+		b := input[i]
 		var symbol uint16
-		if r == p.separator {
-			symbol = 0
-		} else if r < utf8.RuneSelf {
-			symbol = d.ascii[r]
+		if b < utf8.RuneSelf {
+			// d.ascii[b] is 0 when rune(b) == p.separator, so one lookup
+			// resolves both ASCII separators and non-separator ASCII bytes.
+			symbol = d.ascii[b]
+			i++
 		} else {
-			symbol = d.symbol(r)
+			r, size := utf8.DecodeRuneInString(input[i:])
+			if r == p.separator {
+				symbol = 0
+			} else {
+				symbol = d.symbol(r)
+			}
+			i += size
 		}
 		state = d.transitions[int(state)*stride+int(symbol)]
 		if state == 0 {
-			return false
+			return 0
 		}
 	}
-	return d.accept[state]
+	return state
+}
+
+func (p *Pattern) matchDFA(input string) bool {
+	return p.dfa.accept[p.advanceDFA(input)]
 }
 
 func (p *Pattern) matchProgram(input string) bool {
-	var a, b stateSet
-	current, next := &a, &b
+	if len(p.program) == 0 {
+		return false
+	}
+	words := int(p.words)
+	switch {
+	case words <= 8:
+		var a, b [8]uint64
+		return p.matchProgramBuf(input, a[:words], b[:words])
+	case words <= 64:
+		var a, b [64]uint64
+		return p.matchProgramBuf(input, a[:words], b[:words])
+	default:
+		var a, b [maxStateWords]uint64
+		return p.matchProgramBuf(input, a[:words], b[:words])
+	}
+}
+
+func (p *Pattern) matchProgramBuf(input string, current, next stateBits) bool {
 	current.add(p.start)
 	p.close(current)
 
@@ -74,7 +113,7 @@ func (p *Pattern) matchProgram(input string) bool {
 	for _, r := range input {
 		p.step(current, next, r == p.separator, r)
 		current, next = next, current
-		if p.empty(current) {
+		if current.empty() {
 			return false
 		}
 	}
@@ -103,13 +142,13 @@ func containsSeparator(s string, separator rune) bool {
 	return false
 }
 
-func (p *Pattern) step(current, next *stateSet, boundary bool, r rune) {
-	next.clear(p.words)
-	for word := uint16(0); word < p.words; word++ {
+func (p *Pattern) step(current, next stateBits, boundary bool, r rune) {
+	next.clear()
+	for word := range len(current) {
 		active := current[word]
 		for active != 0 {
 			bit := uint16(bits.TrailingZeros64(active))
-			pc := word<<6 | bit
+			pc := uint16(word)<<6 | bit
 			active &= active - 1
 			if int(pc) >= len(p.program) {
 				continue
@@ -148,13 +187,13 @@ func (p *Pattern) step(current, next *stateSet, boundary bool, r rune) {
 	p.close(next)
 }
 
-func (p *Pattern) close(states *stateSet) {
-	for word := uint16(0); word < p.words; word++ {
+func (p *Pattern) close(states stateBits) {
+	for word := range len(states) {
 		var processed uint64
 		for active := states[word]; active != 0; active = states[word] &^ processed {
 			bit := uint16(bits.TrailingZeros64(active))
 			processed |= uint64(1) << bit
-			pc := word<<6 | bit
+			pc := uint16(word)<<6 | bit
 			if int(pc) >= len(p.program) {
 				continue
 			}
@@ -168,13 +207,4 @@ func (p *Pattern) close(states *stateSet) {
 			}
 		}
 	}
-}
-
-func (p *Pattern) empty(states *stateSet) bool {
-	for i := uint16(0); i < p.words; i++ {
-		if states[i] != 0 {
-			return false
-		}
-	}
-	return true
 }

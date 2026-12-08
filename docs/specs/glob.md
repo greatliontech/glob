@@ -330,19 +330,24 @@ The byte limit may be raised but not lowered within a released major version.
 
 ### GLOB-QUOTE-001: Literal quoting
 
-`Quote` maps any string to a pattern whose match set is exactly that string,
-under every valid separator configuration. Each rune with potential pattern
-syntax — `\`, `*`, `?`, `[`, `]`, `{`, `}`, and `,` — is preceded by `\`;
-every other rune is written directly.
+`Quote` escapes each ASCII byte with potential pattern syntax — `\`, `*`, `?`,
+`[`, `]`, `{`, `}`, and `,` — by preceding it with `\`, and preserves every
+other byte verbatim. Quoting strictly at most doubles the byte length
+(`len(Quote(s)) <= 2*len(s)`) for every byte string, preserves invalid UTF-8
+bytes so `Compile` rejects them under GLOB-UNICODE-001, and does not allocate
+when no metacharacter is present.
 
-The mapping is separator-independent by construction: an escaped occurrence
-of the configured separator is structural (GLOB-PATH-002) and matches that
-separator in the input, an escaped non-separator is the literal rune
-(GLOB-SYNTAX-007), and an unescaped ordinary rune that happens to be the
-configured separator is structural and matches itself — in every case the
-pattern consumes exactly the quoted rune. Quoting at most doubles the byte
-length; compilation of a quoted result is subject to GLOB-COMPILE-003 like
-any pattern.
+The mapping is separator-independent by construction for top-level pattern
+positions (outside character classes `[...]`, where `-` and `!` also have
+special meaning): an escaped occurrence of the configured separator is
+structural (GLOB-PATH-002) and matches that separator in the input, an escaped
+non-separator is the literal rune (GLOB-SYNTAX-007), and an unescaped ordinary
+rune that happens to be the configured separator is structural and matches
+itself — in every case the pattern consumes exactly the quoted rune. For every
+valid UTF-8 string `s` whose quoted form fits within GLOB-COMPILE-003,
+`Compile(Quote(s))` matches `s` and no other valid UTF-8 input (under
+GLOB-UNICODE-002, if `s` contains `U+FFFD`, invalid UTF-8 inputs decoding to
+the same `U+FFFD` code-point sequence also match).
 
 ## Subtree Pruning
 
@@ -497,8 +502,11 @@ INV-GLOB-BOUNDED-MATCH: enforced by `FuzzCompiledProgramInvariants`,
 
 ### INV-GLOB-QUOTE-EXACT
 
-For every string and every valid separator, the quoted pattern compiles
-(within GLOB-COMPILE-003 limits) and matches that string and no other input.
+For every byte string `s`, `len(Quote(s)) <= 2*len(s)`. For every valid UTF-8
+string `s` and every valid separator, `Quote(s)` compiles (within
+GLOB-COMPILE-003 limits) and matches `s` and no other valid UTF-8 input. For
+every invalid UTF-8 byte string `s`, `Quote(s)` preserves invalid bytes so
+`Compile(Quote(s))` rejects it under GLOB-UNICODE-001.
 
 INV-GLOB-QUOTE-EXACT: enforced by `TestQuoteMatchesExactlyItsInput` and
 `FuzzQuoteExact`.

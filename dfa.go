@@ -15,9 +15,11 @@ type dfaLimits struct {
 	transitions int
 }
 
-var defaultDFALimits = dfaLimits{
-	states:      maxDFAStates,
-	transitions: maxDFATransitions,
+func defaultDFALimits() dfaLimits {
+	return dfaLimits{
+		states:      maxDFAStates,
+		transitions: maxDFATransitions,
+	}
 }
 
 type dfaRuneClass struct {
@@ -51,32 +53,40 @@ func determinize(p *Pattern, limits dfaLimits) *dfaProgram {
 	words := int(p.words)
 	states := make([]uint64, words, min(limits.states, 16)*words)
 	stateCount := 1
+	// Bucketed deterministic hash table avoids O(states * words) linear scans
+	// during subset construction on adversarial patterns near the state limit.
+	buckets := make(map[uint64][]uint16, min(limits.states, 16))
 
-	intern := func(candidate *stateSet) (uint16, bool) {
-		if p.empty(candidate) {
+	intern := func(candidate stateBits) (uint16, bool) {
+		if candidate.empty() {
 			return 0, true
 		}
-		for state := 1; state < stateCount; state++ {
-			at := state * words
-			if equalStateSet(states[at:at+words], candidate) {
-				return uint16(state), true
+		h := hashStateBits(candidate)
+		for _, state := range buckets[h] {
+			at := int(state) * words
+			if equalStateBits(states[at:at+words], candidate) {
+				return state, true
 			}
 		}
 		if stateCount >= limits.states || (stateCount+1)*stride > limits.transitions {
 			return 0, false
 		}
-		states = append(states, candidate[:p.words]...)
+		id := uint16(stateCount)
+		states = append(states, candidate...)
 		d.transitions = append(d.transitions, make([]uint16, stride)...)
 		d.accept = append(d.accept, false)
+		buckets[h] = append(buckets[h], id)
 		stateCount++
-		return uint16(stateCount - 1), true
+		return id, true
 	}
 
-	var initial, start stateSet
-	initial.add(p.start)
-	p.close(&initial)
-	p.step(&initial, &start, true, 0)
-	startState, ok := intern(&start)
+	current := make(stateBits, words)
+	next := make(stateBits, words)
+
+	current.add(p.start)
+	p.close(current)
+	p.step(current, next, true, 0)
+	startState, ok := intern(next)
 	if !ok {
 		return nil
 	}
@@ -84,16 +94,14 @@ func determinize(p *Pattern, limits dfaLimits) *dfaProgram {
 
 	for state := 1; state < stateCount; state++ {
 		row := state * stride
-		var current stateSet
-		copy(current[:p.words], states[state*words:(state+1)*words])
+		copy(current, states[state*words:(state+1)*words])
 		for symbol := 0; symbol < stride; symbol++ {
-			var next stateSet
 			if symbol == 0 {
-				p.step(&current, &next, true, 0)
+				p.step(current, next, true, 0)
 			} else {
-				p.step(&current, &next, false, classes[symbol-1].representative)
+				p.step(current, next, false, classes[symbol-1].representative)
 			}
-			target, ok := intern(&next)
+			target, ok := intern(next)
 			if !ok {
 				return nil
 			}
@@ -113,9 +121,21 @@ func determinize(p *Pattern, limits dfaLimits) *dfaProgram {
 	return d
 }
 
-func equalStateSet(a []uint64, b *stateSet) bool {
-	for word, value := range a {
-		if value != b[word] {
+func hashStateBits(s stateBits) uint64 {
+	const offset64 = 14695981039346656037
+	const prime64 = 1099511628211
+	h := uint64(offset64)
+	for _, w := range s {
+		h ^= w
+		h *= prime64
+		h ^= h >> 33
+	}
+	return h
+}
+
+func equalStateBits(a, b []uint64) bool {
+	for i, value := range a {
+		if value != b[i] {
 			return false
 		}
 	}

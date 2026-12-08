@@ -35,6 +35,9 @@ type CompileError struct {
 }
 
 func (e *CompileError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
 	if e.Offset < 0 {
 		return "glob: " + e.Message
 	}
@@ -42,9 +45,9 @@ func (e *CompileError) Error() string {
 }
 
 // Pattern is an immutable compiled glob pattern. A Pattern is safe for
-// concurrent use by multiple goroutines. Its zero value is invalid; except for
-// [Pattern.CanMatchInSubtree] (which returns false on a nil receiver), methods
-// must be called on a non-nil Pattern returned by successful compilation.
+// concurrent use by multiple goroutines. Calling [Pattern.Match] or
+// [Pattern.CanMatchInSubtree] on a nil or zero-value Pattern returns false,
+// and [Pattern.String] returns "".
 type Pattern struct {
 	source    string
 	separator rune
@@ -62,7 +65,7 @@ type Pattern struct {
 
 // Compile compiles pattern into an immutable matcher. Pattern must be valid
 // UTF-8 and no longer than [MaxPatternBytes]. Options are applied in order.
-// Compile returns a [CompileError] for invalid syntax or configuration.
+// Compile returns a [*CompileError] for invalid syntax or configuration.
 func Compile(pattern string, options ...Option) (*Pattern, error) {
 	c := config{separator: defaultSeparator}
 	for _, option := range options {
@@ -86,7 +89,10 @@ func MustCompile(pattern string, options ...Option) *Pattern {
 	return p
 }
 
-// String returns the pattern supplied to [Compile].
+// String returns the pattern supplied to [Compile], or "" for a nil Pattern.
 func (p *Pattern) String() string {
+	if p == nil {
+		return ""
+	}
 	return p.source
 }
