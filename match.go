@@ -53,37 +53,42 @@ func (p *Pattern) Match(input string) bool {
 	}
 }
 
-func (p *Pattern) advanceDFA(input string) uint16 {
+// advanceDFA returns the final pre-multiplied transition row offset (state*stride),
+// or 0 if input enters the dead state.
+func (p *Pattern) advanceDFA(input string) int {
 	d := p.dfa
-	state := d.start
-	stride := int(d.stride)
+	trans := d.transitions
+	row := d.startRow
 	for i := 0; i < len(input); {
 		b := input[i]
-		var symbol uint16
 		if b < utf8.RuneSelf {
 			// d.ascii[b] is 0 when rune(b) == p.separator, so one lookup
 			// resolves both ASCII separators and non-separator ASCII bytes.
-			symbol = d.ascii[b]
-			i++
-		} else {
-			r, size := utf8.DecodeRuneInString(input[i:])
-			if r == p.separator {
-				symbol = 0
-			} else {
-				symbol = d.symbol(r)
+			row = int(trans[row+int(d.ascii[b])])
+			if row == 0 {
+				return 0
 			}
-			i += size
+			i++
+			continue
 		}
-		state = d.transitions[int(state)*stride+int(symbol)]
-		if state == 0 {
+		r, size := utf8.DecodeRuneInString(input[i:])
+		var symbol uint16
+		if r != p.separator {
+			symbol = d.symbol(r)
+		}
+		row = int(trans[row+int(symbol)])
+		if row == 0 {
 			return 0
 		}
+		i += size
 	}
-	return state
+	return row
 }
 
 func (p *Pattern) matchDFA(input string) bool {
-	return p.dfa.accept[p.advanceDFA(input)]
+	d := p.dfa
+	row := p.advanceDFA(input)
+	return d.accept[(uint64(row)*d.strideRecip)>>32]
 }
 
 func (p *Pattern) matchProgram(input string) bool {
@@ -108,16 +113,35 @@ func (p *Pattern) matchProgramBuf(input string, current, next stateBits) bool {
 	current.add(p.start)
 	p.close(current)
 
-	p.step(current, next, true, 0)
+	if !p.stepBoundary(current, next) {
+		return false
+	}
 	current, next = next, current
-	for _, r := range input {
-		p.step(current, next, r == p.separator, r)
-		current, next = next, current
-		if current.empty() {
+	sep := p.separator
+	for i := 0; i < len(input); {
+		var r rune
+		if b := input[i]; b < utf8.RuneSelf {
+			r = rune(b)
+			i++
+		} else {
+			var size int
+			r, size = utf8.DecodeRuneInString(input[i:])
+			i += size
+		}
+		var alive bool
+		if r == sep {
+			alive = p.stepBoundary(current, next)
+		} else {
+			alive = p.stepRune(current, next, r)
+		}
+		if !alive {
 			return false
 		}
+		current, next = next, current
 	}
-	p.step(current, next, true, 0)
+	if !p.stepBoundary(current, next) {
+		return false
+	}
 	return next.has(p.accept)
 }
 
@@ -142,62 +166,128 @@ func containsSeparator(s string, separator rune) bool {
 	return false
 }
 
-func (p *Pattern) step(current, next stateBits, boundary bool, r rune) {
+func (p *Pattern) stepBoundary(current, next stateBits) bool {
 	next.clear()
+	prog := p.program
+	bmask := p.boundaryMask
+	useMask := len(bmask) == len(current)
+	var anySet uint64
 	for word := range len(current) {
 		active := current[word]
+		if useMask {
+			active &= bmask[word]
+		}
+		base := uint16(word) << 6
 		for active != 0 {
 			bit := uint16(bits.TrailingZeros64(active))
-			pc := uint16(word)<<6 | bit
+			pc := base | bit
 			active &= active - 1
-			if int(pc) >= len(p.program) {
+			if int(pc) >= len(prog) {
 				continue
 			}
-			in := p.program[pc]
+			in := prog[pc]
 			switch in.op {
-			case opLiteral:
-				if !boundary && r == in.r {
-					next.add(in.out)
-				}
-			case opAny:
-				if !boundary {
-					next.add(in.out)
-				}
-			case opClass:
-				if !boundary && p.classes[in.class].matches(r) {
-					next.add(in.out)
-				}
 			case opBoundary:
-				if boundary {
-					next.add(in.out)
-				}
-			case opStar:
-				if !boundary {
-					next.add(pc)
-				}
+				next.add(in.out)
+				anySet = 1
 			case opGlobstarStart:
-				if boundary {
-					next.add(in.alt)
-				}
+				next.add(in.alt)
+				anySet = 1
 			case opGlobstarBody:
 				next.add(pc)
+				anySet = 1
 			}
 		}
 	}
+	if anySet == 0 {
+		return false
+	}
 	p.close(next)
+	return true
+}
+
+func (p *Pattern) stepRune(current, next stateBits, r rune) bool {
+	next.clear()
+	prog := p.program
+	classes := p.classes
+	rmask := p.runeMask
+	useMask := len(rmask) == len(current)
+	var anySet uint64
+	for word := range len(current) {
+		active := current[word]
+		if useMask {
+			active &= rmask[word]
+		}
+		base := uint16(word) << 6
+		for active != 0 {
+			bit := uint16(bits.TrailingZeros64(active))
+			pc := base | bit
+			active &= active - 1
+			if int(pc) >= len(prog) {
+				continue
+			}
+			in := prog[pc]
+			switch in.op {
+			case opLiteral:
+				if r == in.r {
+					next.add(in.out)
+					anySet = 1
+				}
+			case opAny:
+				next.add(in.out)
+				anySet = 1
+			case opClass:
+				if classes[in.class].matches(r) {
+					next.add(in.out)
+					anySet = 1
+				}
+			case opStar, opGlobstarBody:
+				next.add(pc)
+				anySet = 1
+			}
+		}
+	}
+	if anySet == 0 {
+		return false
+	}
+	p.close(next)
+	return true
 }
 
 func (p *Pattern) close(states stateBits) {
+	prog := p.program
+	emask := p.epsilonMask
+	if len(emask) == len(states) {
+		for word := range len(states) {
+			mask := emask[word]
+			if mask == 0 {
+				continue
+			}
+			var processed uint64
+			base := uint16(word) << 6
+			for active := states[word] & mask; active != 0; active = (states[word] & mask) &^ processed {
+				bit := uint16(bits.TrailingZeros64(active))
+				processed |= uint64(1) << bit
+				in := prog[base|bit]
+				states.add(in.out)
+				if in.op == opSplit {
+					states.add(in.alt)
+				}
+			}
+		}
+		return
+	}
 	for word := range len(states) {
 		var processed uint64
+		base := uint16(word) << 6
 		for active := states[word]; active != 0; active = states[word] &^ processed {
 			bit := uint16(bits.TrailingZeros64(active))
 			processed |= uint64(1) << bit
-			pc := uint16(word)<<6 | bit
-			if int(pc) >= len(p.program) {
+			pc := base | bit
+			if int(pc) >= len(prog) {
 				continue
 			}
-			in := p.program[pc]
+			in := prog[pc]
 			switch in.op {
 			case opJump, opStar, opGlobstarStart, opGlobstarBody:
 				states.add(in.out)

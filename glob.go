@@ -49,24 +49,30 @@ func (e *CompileError) Error() string {
 // [Pattern.CanMatchInSubtree] on a nil or zero-value Pattern returns false,
 // and [Pattern.String] returns "".
 type Pattern struct {
-	source    string
-	separator rune
-	kind      matcherKind
-	prefix    string
-	suffix    string
-	start     uint16
-	accept    uint16
-	words     uint16
-	program   []instruction
-	classes   []characterClass
-	subtree   []uint64
-	dfa       *dfaProgram
+	source       string
+	separator    rune
+	kind         matcherKind
+	prefix       string
+	suffix       string
+	start        uint16
+	accept       uint16
+	words        uint16
+	program      []instruction
+	classes      []characterClass
+	epsilonMask  []uint64
+	runeMask     []uint64
+	boundaryMask []uint64
+	subtree      []uint64
+	dfa          *dfaProgram
 }
 
 // Compile compiles pattern into an immutable matcher. Pattern must be valid
 // UTF-8 and no longer than [MaxPatternBytes]. Options are applied in order.
 // Compile returns a [*CompileError] for invalid syntax or configuration.
 func Compile(pattern string, options ...Option) (*Pattern, error) {
+	if len(options) == 0 {
+		return compile(pattern, defaultSeparator)
+	}
 	c := config{separator: defaultSeparator}
 	for _, option := range options {
 		if option == nil {

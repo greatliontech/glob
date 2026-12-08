@@ -26,14 +26,19 @@ type nodeKind uint8
 
 const (
 	nodeToken nodeKind = iota
+	nodeFlatSequence
 	nodeSequence
 	nodeAlternative
 )
 
 type syntaxNode struct {
-	kind     nodeKind
-	token    token
-	children []*syntaxNode
+	kind  nodeKind
+	token token
+	// For nodeToken: [a, b) is the byte span in pattern.
+	// For nodeSequence / nodeAlternative: [a, b) is the slice span in parser.children.
+	// For nodeFlatSequence: [a, b) is the direct slice span in parser.nodes.
+	a int32
+	b int32
 }
 
 type interval struct {
@@ -77,6 +82,9 @@ type parser struct {
 	pattern   string
 	separator rune
 	pos       int
+	hasEscape bool
+	nodes     []syntaxNode
+	children  []int32
 	classes   []characterClass
 }
 
@@ -96,7 +104,11 @@ func compilePattern(pattern string, separator rune, allowSpecialization bool) (*
 		return nil, compileError(offset, "pattern is not valid UTF-8")
 	}
 
-	p := parser{pattern: pattern, separator: separator}
+	p := parser{
+		pattern:   pattern,
+		separator: separator,
+		nodes:     make([]syntaxNode, 0, len(pattern)+1),
+	}
 	root, stop, err := p.parseSequence(false)
 	if err != nil {
 		return nil, err
@@ -105,7 +117,7 @@ func compilePattern(pattern string, separator rune, allowSpecialization bool) (*
 		panic("glob: parser stopped at top level")
 	}
 	if allowSpecialization {
-		fast := specialize(root, separator)
+		fast := specialize(&p, root, separator)
 		if fast.kind != matcherProgram {
 			return &Pattern{
 				source:    pattern,
@@ -117,18 +129,50 @@ func compilePattern(pattern string, separator rune, allowSpecialization bool) (*
 		}
 	}
 
-	lex := []lexInstruction{{op: lexAccept}}
-	start := compileLex(root, 0, &lex)
+	lex := make([]lexInstruction, 1, len(p.nodes)+1)
+	lex[0] = lexInstruction{op: lexAccept}
+	start := compileLex(&p, root, 0, &lex)
 	program, programStart, accept := compileProgram(lex, start)
 
+	words := (len(program) + 63) / 64
+	masks := make([]uint64, 3*words)
+	epsMask := masks[:words]
+	runeMask := masks[words : 2*words]
+	boundMask := masks[2*words : 3*words]
+	for pc, in := range program {
+		bit := uint64(1) << (uint(pc) & 63)
+		w := pc >> 6
+		switch in.op {
+		case opJump, opSplit:
+			epsMask[w] |= bit
+		case opLiteral, opAny, opClass:
+			runeMask[w] |= bit
+		case opBoundary:
+			boundMask[w] |= bit
+		case opStar:
+			epsMask[w] |= bit
+			runeMask[w] |= bit
+		case opGlobstarStart:
+			epsMask[w] |= bit
+			boundMask[w] |= bit
+		case opGlobstarBody:
+			epsMask[w] |= bit
+			runeMask[w] |= bit
+			boundMask[w] |= bit
+		}
+	}
+
 	compiled := &Pattern{
-		source:    pattern,
-		separator: separator,
-		start:     uint16(programStart),
-		accept:    uint16(accept),
-		words:     uint16((len(program) + 63) / 64),
-		program:   program,
-		classes:   p.classes,
+		source:       pattern,
+		separator:    separator,
+		start:        uint16(programStart),
+		accept:       uint16(accept),
+		words:        uint16(words),
+		program:      program,
+		classes:      p.classes,
+		epsilonMask:  epsMask,
+		runeMask:     runeMask,
+		boundaryMask: boundMask,
 	}
 	if allowSpecialization {
 		if dfa := determinize(compiled, defaultDFALimits()); dfa != nil {
@@ -146,6 +190,10 @@ func compilePattern(pattern string, separator rune, allowSpecialization bool) (*
 
 func firstInvalidUTF8(s string) int {
 	for offset := 0; offset < len(s); {
+		if s[offset] < utf8.RuneSelf {
+			offset++
+			continue
+		}
 		r, width := utf8.DecodeRuneInString(s[offset:])
 		if r == utf8.RuneError && width == 1 {
 			return offset
@@ -159,44 +207,86 @@ func compileError(offset int, message string) error {
 	return &CompileError{Offset: offset, Message: message}
 }
 
-func tokenNode(t token) *syntaxNode {
-	return &syntaxNode{kind: nodeToken, token: t}
+func (p *parser) addToken(t token, start, end int) int32 {
+	idx := int32(len(p.nodes))
+	p.nodes = append(p.nodes, syntaxNode{
+		kind:  nodeToken,
+		token: t,
+		a:     int32(start),
+		b:     int32(end),
+	})
+	return idx
 }
 
-func sequenceNode(children []*syntaxNode) *syntaxNode {
-	return &syntaxNode{kind: nodeSequence, children: children}
+func (p *parser) addContainer(kind nodeKind, items []int32) int32 {
+	start := int32(len(p.children))
+	p.children = append(p.children, items...)
+	end := int32(len(p.children))
+	idx := int32(len(p.nodes))
+	p.nodes = append(p.nodes, syntaxNode{
+		kind: kind,
+		a:    start,
+		b:    end,
+	})
+	return idx
 }
 
-func (p *parser) parseSequence(inGroup bool) (*syntaxNode, rune, error) {
-	var children []*syntaxNode
+func (p *parser) parseSequence(inGroup bool) (int32, rune, error) {
+	// Fast path for sequences without nested groups: append token nodes
+	// directly to p.nodes with zero p.children allocation. If a '{' group is
+	// encountered, materialize the already-parsed token indices into children.
+	flat := !inGroup
+	flatStart := int32(len(p.nodes))
+	var localBuf [32]int32
+	children := localBuf[:0]
+	addChild := func(idx int32) {
+		if !flat {
+			children = append(children, idx)
+		}
+	}
 	for p.pos < len(p.pattern) {
 		offset := p.pos
-		r, width := utf8.DecodeRuneInString(p.pattern[p.pos:])
+		var r rune
+		var width int
+		if b := p.pattern[p.pos]; b < utf8.RuneSelf {
+			r = rune(b)
+			width = 1
+		} else {
+			r, width = utf8.DecodeRuneInString(p.pattern[p.pos:])
+		}
 
 		if inGroup && (r == ',' || r == '}') {
-			return sequenceNode(children), r, nil
+			return p.addContainer(nodeSequence, children), r, nil
 		}
 
 		switch r {
 		case '\\':
+			p.hasEscape = true
 			p.pos += width
 			if p.pos == len(p.pattern) {
-				return nil, 0, compileError(offset, "trailing escape")
+				return 0, 0, compileError(offset, "trailing escape")
 			}
-			escaped, escapedWidth := utf8.DecodeRuneInString(p.pattern[p.pos:])
+			var escaped rune
+			var escapedWidth int
+			if b := p.pattern[p.pos]; b < utf8.RuneSelf {
+				escaped = rune(b)
+				escapedWidth = 1
+			} else {
+				escaped, escapedWidth = utf8.DecodeRuneInString(p.pattern[p.pos:])
+			}
 			p.pos += escapedWidth
 			if escaped == p.separator {
-				children = append(children, tokenNode(token{kind: tokenSeparator}))
+				addChild(p.addToken(token{kind: tokenSeparator}, offset, p.pos))
 			} else {
-				children = append(children, tokenNode(token{kind: tokenLiteral, r: escaped}))
+				addChild(p.addToken(token{kind: tokenLiteral, r: escaped}, offset, p.pos))
 			}
 
 		case '[':
 			n, err := p.parseClass()
 			if err != nil {
-				return nil, 0, err
+				return 0, 0, err
 			}
-			children = append(children, n)
+			addChild(n)
 
 		case '*':
 			count := 0
@@ -208,58 +298,71 @@ func (p *parser) parseSequence(inGroup bool) (*syntaxNode, rune, error) {
 			if count == 2 {
 				kind = tokenGlobstarCandidate
 			}
-			children = append(children, tokenNode(token{kind: kind}))
+			addChild(p.addToken(token{kind: kind}, offset, p.pos))
 
 		case '?':
 			p.pos += width
-			children = append(children, tokenNode(token{kind: tokenAny}))
+			addChild(p.addToken(token{kind: tokenAny}, offset, p.pos))
 
 		case '{':
+			if flat {
+				flat = false
+				for i := flatStart; i < int32(len(p.nodes)); i++ {
+					children = append(children, i)
+				}
+			}
 			n, err := p.parseGroup()
 			if err != nil {
-				return nil, 0, err
+				return 0, 0, err
 			}
 			children = append(children, n)
 
 		case '}':
 			if r != p.separator {
-				return nil, 0, compileError(offset, "unmatched closing brace")
+				return 0, 0, compileError(offset, "unmatched closing brace")
 			}
 			p.pos += width
-			children = append(children, tokenNode(token{kind: tokenSeparator}))
+			addChild(p.addToken(token{kind: tokenSeparator}, offset, p.pos))
 
 		case ',':
 			p.pos += width
 			if r == p.separator {
-				children = append(children, tokenNode(token{kind: tokenSeparator}))
+				addChild(p.addToken(token{kind: tokenSeparator}, offset, p.pos))
 			} else {
-				children = append(children, tokenNode(token{kind: tokenLiteral, r: r}))
+				addChild(p.addToken(token{kind: tokenLiteral, r: r}, offset, p.pos))
 			}
 
 		default:
 			p.pos += width
 			if r == p.separator {
-				children = append(children, tokenNode(token{kind: tokenSeparator}))
+				addChild(p.addToken(token{kind: tokenSeparator}, offset, p.pos))
 			} else {
-				children = append(children, tokenNode(token{kind: tokenLiteral, r: r}))
+				addChild(p.addToken(token{kind: tokenLiteral, r: r}, offset, p.pos))
 			}
 		}
 	}
 	if inGroup {
-		return sequenceNode(children), 0, compileError(len(p.pattern), "unclosed alternative group")
+		return p.addContainer(nodeSequence, children), 0, compileError(len(p.pattern), "unclosed alternative group")
 	}
-	return sequenceNode(children), 0, nil
+	if flat {
+		flatEnd := int32(len(p.nodes))
+		idx := flatEnd
+		p.nodes = append(p.nodes, syntaxNode{kind: nodeFlatSequence, a: flatStart, b: flatEnd})
+		return idx, 0, nil
+	}
+	return p.addContainer(nodeSequence, children), 0, nil
 }
 
-func (p *parser) parseGroup() (*syntaxNode, error) {
+func (p *parser) parseGroup() (int32, error) {
 	open := p.pos
 	p.pos++
-	var alternatives []*syntaxNode
+	var altBuf [8]int32
+	alternatives := altBuf[:0]
 	commas := 0
 	for {
 		alternative, stop, err := p.parseSequence(true)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 		alternatives = append(alternatives, alternative)
 		switch stop {
@@ -269,11 +372,11 @@ func (p *parser) parseGroup() (*syntaxNode, error) {
 		case '}':
 			p.pos++
 			if commas == 0 {
-				return nil, compileError(open, "alternative group requires a comma")
+				return 0, compileError(open, "alternative group requires a comma")
 			}
-			return &syntaxNode{kind: nodeAlternative, children: alternatives}, nil
+			return p.addContainer(nodeAlternative, alternatives), nil
 		default:
-			return nil, compileError(open, "unclosed alternative group")
+			return 0, compileError(open, "unclosed alternative group")
 		}
 	}
 }
@@ -284,7 +387,7 @@ type classToken struct {
 	offset int
 }
 
-func (p *parser) parseClass() (*syntaxNode, error) {
+func (p *parser) parseClass() (int32, error) {
 	open := p.pos
 	p.pos++
 	negated := false
@@ -293,15 +396,23 @@ func (p *parser) parseClass() (*syntaxNode, error) {
 		p.pos++
 	}
 
-	var tokens []classToken
+	var tokBuf [16]classToken
+	tokens := tokBuf[:0]
 	closed := false
 	for p.pos < len(p.pattern) {
 		offset := p.pos
-		r, width := utf8.DecodeRuneInString(p.pattern[p.pos:])
+		var r rune
+		var width int
+		if b := p.pattern[p.pos]; b < utf8.RuneSelf {
+			r = rune(b)
+			width = 1
+		} else {
+			r, width = utf8.DecodeRuneInString(p.pattern[p.pos:])
+		}
 		if r == '\\' {
 			p.pos += width
 			if p.pos == len(p.pattern) {
-				return nil, compileError(offset, "trailing escape in character class")
+				return 0, compileError(offset, "trailing escape in character class")
 			}
 			r, width = utf8.DecodeRuneInString(p.pattern[p.pos:])
 			p.pos += width
@@ -322,31 +433,39 @@ func (p *parser) parseClass() (*syntaxNode, error) {
 		tokens = append(tokens, classToken{r: r, hyphen: r == '-', offset: offset})
 	}
 	if !closed {
-		return nil, compileError(open, "unclosed character class")
+		return 0, compileError(open, "unclosed character class")
 	}
 	if len(tokens) == 0 {
-		return nil, compileError(open, "empty character class")
+		return 0, compileError(open, "empty character class")
 	}
 
-	operators := make([]bool, len(tokens))
+	var opBuf [16]bool
+	var usedBuf [16]bool
+	var operators, used []bool
+	if len(tokens) <= len(opBuf) {
+		operators = opBuf[:len(tokens)]
+		used = usedBuf[:len(tokens)]
+	} else {
+		operators = make([]bool, len(tokens))
+		used = make([]bool, len(tokens))
+	}
 	for i, t := range tokens {
 		operators[i] = t.hyphen && i != 0 && i != len(tokens)-1
 	}
-	used := make([]bool, len(tokens))
-	var ranges []interval
+	ranges := make([]interval, 0, len(tokens))
 	for i, operator := range operators {
 		if !operator {
 			continue
 		}
 		if operators[i-1] || operators[i+1] || used[i-1] || used[i+1] {
-			return nil, compileError(tokens[i].offset, "malformed character range")
+			return 0, compileError(tokens[i].offset, "malformed character range")
 		}
 		lo, hi := tokens[i-1].r, tokens[i+1].r
 		if lo == p.separator || hi == p.separator {
-			return nil, compileError(tokens[i].offset, "separator is a character range endpoint")
+			return 0, compileError(tokens[i].offset, "separator is a character range endpoint")
 		}
 		if hi < lo {
-			return nil, compileError(tokens[i].offset, "descending character range")
+			return 0, compileError(tokens[i].offset, "descending character range")
 		}
 		used[i-1], used[i], used[i+1] = true, true, true
 		ranges = append(ranges, interval{lo: lo, hi: hi})
@@ -356,29 +475,31 @@ func (p *parser) parseClass() (*syntaxNode, error) {
 			continue
 		}
 		if operators[i] {
-			return nil, compileError(t.offset, "malformed character range")
+			return 0, compileError(t.offset, "malformed character range")
 		}
 		if t.r == p.separator {
-			return nil, compileError(t.offset, "separator is a character class member")
+			return 0, compileError(t.offset, "separator is a character class member")
 		}
 		ranges = append(ranges, interval{lo: t.r, hi: t.r})
 	}
 
-	slices.SortFunc(ranges, func(a, b interval) int {
-		if a.lo < b.lo {
-			return -1
-		}
-		if a.lo > b.lo {
-			return 1
-		}
-		if a.hi < b.hi {
-			return -1
-		}
-		if a.hi > b.hi {
-			return 1
-		}
-		return 0
-	})
+	if len(ranges) > 1 {
+		slices.SortFunc(ranges, func(a, b interval) int {
+			if a.lo < b.lo {
+				return -1
+			}
+			if a.lo > b.lo {
+				return 1
+			}
+			if a.hi < b.hi {
+				return -1
+			}
+			if a.hi > b.hi {
+				return 1
+			}
+			return 0
+		})
+	}
 	merged := ranges[:0]
 	for _, v := range ranges {
 		if len(merged) == 0 || v.lo > merged[len(merged)-1].hi+1 {
@@ -395,7 +516,7 @@ func (p *parser) parseClass() (*syntaxNode, error) {
 		panic("glob: character class bound exceeded")
 	}
 	p.classes = append(p.classes, characterClass{negated: negated, ranges: merged})
-	return tokenNode(token{kind: tokenClass, class: uint16(class)}), nil
+	return p.addToken(token{kind: tokenClass, class: uint16(class)}, open, p.pos), nil
 }
 
 type lexOpcode uint8
@@ -412,22 +533,37 @@ type lexInstruction struct {
 	out, alt int
 }
 
-func compileLex(n *syntaxNode, next int, program *[]lexInstruction) int {
+func compileLex(p *parser, nodeIdx int32, next int, program *[]lexInstruction) int {
+	n := p.nodes[nodeIdx]
 	switch n.kind {
 	case nodeToken:
 		pc := len(*program)
 		*program = append(*program, lexInstruction{op: lexToken, token: n.token, out: next})
 		return pc
+	case nodeFlatSequence:
+		start := next
+		for i := n.b - 1; i >= n.a; i-- {
+			start = compileLex(p, i, start, program)
+		}
+		return start
 	case nodeSequence:
 		start := next
-		for i := len(n.children) - 1; i >= 0; i-- {
-			start = compileLex(n.children[i], start, program)
+		children := p.children[n.a:n.b]
+		for i := len(children) - 1; i >= 0; i-- {
+			start = compileLex(p, children[i], start, program)
 		}
 		return start
 	case nodeAlternative:
-		starts := make([]int, len(n.children))
-		for i, child := range n.children {
-			starts[i] = compileLex(child, next, program)
+		children := p.children[n.a:n.b]
+		var startBuf [8]int
+		var starts []int
+		if len(children) <= len(startBuf) {
+			starts = startBuf[:len(children)]
+		} else {
+			starts = make([]int, len(children))
+		}
+		for i, child := range children {
+			starts[i] = compileLex(p, child, next, program)
 		}
 		start := starts[len(starts)-1]
 		for i := len(starts) - 2; i >= 0; i-- {
@@ -569,7 +705,7 @@ const maxProgramStates = 9*MaxPatternBytes + 10
 
 func compileProgram(lex []lexInstruction, lexStart int) ([]instruction, int, int) {
 	productCount := len(lex) * int(componentStateCount)
-	program := make([]instruction, productCount)
+	program := make([]instruction, productCount, productCount*2+4)
 	accept := len(program)
 	program = append(program, instruction{op: opAccept})
 
@@ -611,11 +747,13 @@ func compileProgram(lex []lexInstruction, lexStart int) ([]instruction, int, int
 // start before topological ordering, reducing NFA state counts (often 3x-6x on
 // patterns without separators or globstars) while preserving exact semantics.
 func pruneAndCompact(program []instruction, start, accept int) ([]instruction, int, int) {
-	resolved := make([]int, len(program))
+	n := len(program)
+	resolved := make([]int32, n)
 	for i := range resolved {
 		resolved[i] = -1
 	}
-	var chain []int
+	var chainBuf [16]int32
+	chain := chainBuf[:0]
 	resolve := func(pc int) int {
 		cur := pc
 		chain = chain[:0]
@@ -624,16 +762,17 @@ func pruneAndCompact(program []instruction, start, accept int) ([]instruction, i
 				for _, node := range chain {
 					resolved[node] = r
 				}
-				return r
+				return int(r)
 			}
 			if program[cur].op != opJump {
-				resolved[cur] = cur
+				r := int32(cur)
+				resolved[cur] = r
 				for _, node := range chain {
-					resolved[node] = cur
+					resolved[node] = r
 				}
 				return cur
 			}
-			chain = append(chain, cur)
+			chain = append(chain, int32(cur))
 			cur = int(program[cur].out)
 		}
 	}
@@ -641,18 +780,18 @@ func pruneAndCompact(program []instruction, start, accept int) ([]instruction, i
 	start = resolve(start)
 	accept = resolve(accept)
 
-	reachable := make([]bool, len(program))
-	queue := make([]int, 0, min(len(program), 64))
+	reachable := make([]bool, n)
+	queue := make([]int32, 0, min(n, 64))
 	visit := func(pc int) {
 		pc = resolve(pc)
 		if !reachable[pc] {
 			reachable[pc] = true
-			queue = append(queue, pc)
+			queue = append(queue, int32(pc))
 		}
 	}
 	visit(start)
 	for head := 0; head < len(queue); head++ {
-		pc := queue[head]
+		pc := int(queue[head])
 		in := program[pc]
 		switch in.op {
 		case opLiteral, opAny, opClass, opBoundary, opStar, opGlobstarBody:
@@ -664,10 +803,10 @@ func pruneAndCompact(program []instruction, start, accept int) ([]instruction, i
 	}
 	if !reachable[accept] {
 		reachable[accept] = true
-		queue = append(queue, accept)
+		queue = append(queue, int32(accept))
 	}
 
-	remap := make([]uint16, len(program))
+	remap := make([]uint16, n)
 	compacted := make([]instruction, len(queue))
 	for i, old := range queue {
 		remap[old] = checkedIndex(i)
@@ -734,41 +873,41 @@ func checkedIndex(i int) uint16 {
 }
 
 func orderByEpsilon(program []instruction, start, accept int) ([]instruction, int, int) {
-	indegree := make([]int, len(program))
+	n := len(program)
+	indegree := make([]int32, n)
 	for _, in := range program {
-		targets, n := epsilonTargets(in)
-		for i := range n {
+		targets, count := epsilonTargets(in)
+		for i := range count {
 			indegree[targets[i]]++
 		}
 	}
-	queue := make([]int, 0, len(program))
+	// BFS queue doubles as the emitted topological order.
+	order := make([]int32, 0, n)
 	for pc, degree := range indegree {
 		if degree == 0 {
-			queue = append(queue, pc)
+			order = append(order, int32(pc))
 		}
 	}
-	order := make([]int, 0, len(program))
-	for head := 0; head < len(queue); head++ {
-		pc := queue[head]
-		order = append(order, pc)
-		targets, n := epsilonTargets(program[pc])
-		for i := range n {
+	for head := 0; head < len(order); head++ {
+		pc := int(order[head])
+		targets, count := epsilonTargets(program[pc])
+		for i := range count {
 			target := targets[i]
 			indegree[target]--
 			if indegree[target] == 0 {
-				queue = append(queue, target)
+				order = append(order, int32(target))
 			}
 		}
 	}
-	if len(order) != len(program) {
+	if len(order) != n {
 		panic("glob: epsilon graph contains a cycle")
 	}
 
-	remap := make([]uint16, len(program))
+	remap := make([]uint16, n)
 	for next, old := range order {
 		remap[old] = checkedIndex(next)
 	}
-	ordered := make([]instruction, len(program))
+	ordered := make([]instruction, n)
 	for next, old := range order {
 		in := program[old]
 		switch in.op {

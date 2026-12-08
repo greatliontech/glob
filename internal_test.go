@@ -114,6 +114,8 @@ func TestExecutionStrategiesMatchProgram(t *testing.T) {
 		{"λόγος", '/', matcherLiteral},
 		{"**", '/', matcherAll},
 		{"**/*.go", '/', matcherRecursiveSuffix},
+		{`**/*\.go`, '/', matcherRecursiveSuffix},
+		{`**/*\*`, '/', matcherRecursiveSuffix},
 		{"**/*", '/', matcherRecursiveSuffix},
 		{"**/*λ", '/', matcherRecursiveSuffix},
 		{"*.go", '.', matcherSingleStar},
@@ -151,7 +153,8 @@ func TestExecutionStrategiesMatchProgram(t *testing.T) {
 		}
 		switch p.kind {
 		case matcherProgram:
-			if len(p.program) == 0 || len(p.subtree) != int(p.words) {
+			if len(p.program) == 0 || len(p.subtree) != int(p.words) ||
+				len(p.epsilonMask) != int(p.words) || len(p.runeMask) != int(p.words) || len(p.boundaryMask) != int(p.words) {
 				t.Errorf("Compile(%q, %q) selected program with incomplete state", tt.pattern, tt.separator)
 			}
 			if p.dfa != nil {
@@ -161,11 +164,13 @@ func TestExecutionStrategiesMatchProgram(t *testing.T) {
 			if p.dfa == nil || len(p.dfa.transitions) == 0 || len(p.dfa.subtree) != len(p.dfa.accept) {
 				t.Errorf("Compile(%q, %q) selected an incomplete DFA", tt.pattern, tt.separator)
 			}
-			if len(p.program) != 0 || len(p.classes) != 0 || p.words != 0 || len(p.subtree) != 0 {
+			if len(p.program) != 0 || len(p.classes) != 0 || p.words != 0 || len(p.subtree) != 0 ||
+				len(p.epsilonMask) != 0 || len(p.runeMask) != 0 || len(p.boundaryMask) != 0 {
 				t.Errorf("Compile(%q, %q) DFA retained fallback state", tt.pattern, tt.separator)
 			}
 		default:
-			if p.dfa != nil || len(p.program) != 0 || len(p.classes) != 0 || p.words != 0 || len(p.subtree) != 0 {
+			if p.dfa != nil || len(p.program) != 0 || len(p.classes) != 0 || p.words != 0 || len(p.subtree) != 0 ||
+				len(p.epsilonMask) != 0 || len(p.runeMask) != 0 || len(p.boundaryMask) != 0 {
 				t.Errorf("Compile(%q, %q) specialization retained compiled state", tt.pattern, tt.separator)
 			}
 		}
@@ -243,7 +248,37 @@ func TestDeterminizationLimits(t *testing.T) {
 		t.Fatal("dead DFA state 0 must not accept or match subtrees")
 	}
 	if next := full.transitions[int(full.start)*int(full.stride)+int(full.ascii['z'])]; next != 0 {
-		t.Fatalf("dead transition on 'z' mapped to state %d, want 0", next)
+		t.Fatalf("dead transition on 'z' mapped to row offset %d, want 0", next)
+	}
+
+	// Verify custom limits exceeding default stack-table bounds (> maxDFAStates)
+	// and uint16 pre-multiplied row-offset ceiling (> 65536 transitions).
+	wideProg, err := compileFallback(strings.Repeat("{,a}", maxDFAStates)+"b", defaultSeparator)
+	if err != nil {
+		t.Fatalf("compileFallback(wide): %v", err)
+	}
+	wideDFA := determinize(wideProg, dfaLimits{states: maxDFAStates + 16, transitions: maxDFATransitions})
+	if wideDFA == nil {
+		t.Fatal("determinize failed with custom states > maxDFAStates under uint16 transition ceiling")
+	}
+	widePat := &Pattern{source: wideProg.source, separator: wideProg.separator, kind: matcherDFA, dfa: wideDFA}
+	if !widePat.Match(strings.Repeat("a", maxDFAStates)+"b") || widePat.Match("c") {
+		t.Fatal("wide custom-limit DFA gave wrong match verdict")
+	}
+	// Construct a program whose stride*stateCount exceeds math.MaxUint16 when
+	// limits.transitions exceeds 65536: determinize must refuse rather than wrap uint16.
+	var disjointClass strings.Builder
+	disjointClass.WriteByte('[')
+	for i := 0; i < 64; i++ {
+		disjointClass.WriteRune(rune(0x0100 + i*2))
+	}
+	disjointClass.WriteByte(']')
+	overflowProg, err := compileFallback(strings.Repeat("{,a}", 550)+disjointClass.String(), defaultSeparator)
+	if err != nil {
+		t.Fatalf("compileFallback(overflow): %v", err)
+	}
+	if determinize(overflowProg, dfaLimits{states: 40000, transitions: 200000}) != nil {
+		t.Fatal("determinize accepted custom limits exceeding uint16 row-offset range")
 	}
 
 	pattern := strings.Repeat("{,a}", maxDFAStates) + "b"

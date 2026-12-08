@@ -30,6 +30,8 @@ type dfaRuneClass struct {
 type dfaProgram struct {
 	start       uint16
 	stride      uint16
+	startRow    int
+	strideRecip uint64
 	transitions []uint16
 	accept      []bool
 	subtree     []bool
@@ -44,48 +46,77 @@ func determinize(p *Pattern, limits dfaLimits) *dfaProgram {
 		return nil
 	}
 
+	initCap := min(limits.states, limits.transitions/stride, 16)
 	d := &dfaProgram{
 		stride:      uint16(stride),
-		transitions: make([]uint16, stride),
-		accept:      []bool{false},
+		transitions: make([]uint16, stride, initCap*stride),
+		accept:      make([]bool, 1, initCap),
 		classes:     classes,
 	}
 	words := int(p.words)
-	states := make([]uint64, words, min(limits.states, 16)*words)
+	states := make([]uint64, words, initCap*words)
 	stateCount := 1
-	// Bucketed deterministic hash table avoids O(states * words) linear scans
-	// during subset construction on adversarial patterns near the state limit.
-	buckets := make(map[uint64][]uint16, min(limits.states, 16))
+	// Open-chained power-of-2 hash table avoids Go map overhead and O(states * words)
+	// linear scans during subset construction on adversarial patterns near the state limit.
+	tableSize := 64
+	for tableSize < limits.states*2 && tableSize < 1<<16 {
+		tableSize <<= 1
+	}
+	var headBuf [512]uint16
+	var head []uint16
+	if tableSize <= len(headBuf) {
+		head = headBuf[:tableSize]
+	} else {
+		head = make([]uint16, tableSize)
+	}
+	tableMask := uint64(tableSize - 1)
+	var nextBuf [maxDFAStates]uint16
+	var nextInBucket []uint16
+	if limits.states <= len(nextBuf) {
+		nextInBucket = nextBuf[:1]
+	} else {
+		nextInBucket = make([]uint16, 1, initCap)
+	}
 
 	intern := func(candidate stateBits) (uint16, bool) {
 		if candidate.empty() {
 			return 0, true
 		}
-		h := hashStateBits(candidate)
-		for _, state := range buckets[h] {
+		slot := hashStateBits(candidate) & tableMask
+		for state := head[slot]; state != 0; state = nextInBucket[state] {
 			at := int(state) * words
 			if equalStateBits(states[at:at+words], candidate) {
 				return state, true
 			}
 		}
-		if stateCount >= limits.states || (stateCount+1)*stride > limits.transitions {
+		if stateCount >= limits.states || (stateCount+1)*stride > limits.transitions || stateCount*stride > int(^uint16(0)) {
 			return 0, false
 		}
 		id := uint16(stateCount)
 		states = append(states, candidate...)
-		d.transitions = append(d.transitions, make([]uint16, stride)...)
+		n := len(d.transitions)
+		d.transitions = slices.Grow(d.transitions, stride)[:n+stride]
 		d.accept = append(d.accept, false)
-		buckets[h] = append(buckets[h], id)
+		nextInBucket = append(nextInBucket, head[slot])
+		head[slot] = id
 		stateCount++
 		return id, true
 	}
 
-	current := make(stateBits, words)
-	next := make(stateBits, words)
+	var buf [16]uint64
+	var current, next stateBits
+	if 2*words <= len(buf) {
+		current = buf[:words]
+		next = buf[words : 2*words]
+	} else {
+		backing := make([]uint64, 2*words)
+		current = backing[:words]
+		next = backing[words:]
+	}
 
 	current.add(p.start)
 	p.close(current)
-	p.step(current, next, true, 0)
+	p.stepBoundary(current, next)
 	startState, ok := intern(next)
 	if !ok {
 		return nil
@@ -97,9 +128,9 @@ func determinize(p *Pattern, limits dfaLimits) *dfaProgram {
 		copy(current, states[state*words:(state+1)*words])
 		for symbol := 0; symbol < stride; symbol++ {
 			if symbol == 0 {
-				p.step(current, next, true, 0)
+				p.stepBoundary(current, next)
 			} else {
-				p.step(current, next, false, classes[symbol-1].representative)
+				p.stepRune(current, next, classes[symbol-1].representative)
 			}
 			target, ok := intern(next)
 			if !ok {
@@ -118,6 +149,19 @@ func determinize(p *Pattern, limits dfaLimits) *dfaProgram {
 		}
 	}
 	d.subtree = computeDFASubtree(d)
+
+	// Pre-multiply transition targets by stride so advanceDFA indexes directly
+	// without per-byte multiplication. Dead state 0 remains 0.
+	strideU16 := uint16(stride)
+	for i, target := range d.transitions {
+		if target != 0 {
+			d.transitions[i] = target * strideU16
+		}
+	}
+	d.startRow = int(d.start) * stride
+	// Exact reciprocal for state = (uint64(row) * strideRecip) >> 32 over all
+	// row = state*stride <= 65535 (row < 2^32 guarantees zero rounding error).
+	d.strideRecip = (uint64(1)<<32 + uint64(stride) - 1) / uint64(stride)
 	return d
 }
 
@@ -143,15 +187,31 @@ func equalStateBits(a, b []uint64) bool {
 }
 
 func dfaRuneClasses(p *Pattern) []dfaRuneClass {
-	max := int64(utf8.MaxRune) + 1
-	cuts := []int64{
-		0,
-		max,
-		surrogateMin,
-		surrogateMax + 1,
-		int64(p.separator),
-		int64(p.separator) + 1,
+	maxRune := int64(utf8.MaxRune) + 1
+	cutCap := 6
+	for _, in := range p.program {
+		if in.op == opLiteral {
+			cutCap += 2
+		}
 	}
+	for _, class := range p.classes {
+		cutCap += 2 * len(class.ranges)
+	}
+	var cutBuf [32]int64
+	var cuts []int64
+	if cutCap <= len(cutBuf) {
+		cuts = cutBuf[:0]
+	} else {
+		cuts = make([]int64, 0, cutCap)
+	}
+	cuts = append(cuts,
+		0,
+		maxRune,
+		surrogateMin,
+		surrogateMax+1,
+		int64(p.separator),
+		int64(p.separator)+1,
+	)
 	for _, in := range p.program {
 		if in.op == opLiteral {
 			cuts = append(cuts, int64(in.r), int64(in.r)+1)

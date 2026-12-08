@@ -126,7 +126,9 @@ func hasConsecutiveSeparators(s string, sep rune) bool {
 }
 
 func (p *Pattern) canMatchSubtreeDFA(childPrefix string) bool {
-	return p.dfa.subtree[p.advanceDFA(childPrefix)]
+	d := p.dfa
+	row := p.advanceDFA(childPrefix)
+	return d.subtree[(uint64(row)*d.strideRecip)>>32]
 }
 
 func (p *Pattern) canMatchSubtreeProgram(childPrefix string) bool {
@@ -151,14 +153,31 @@ func (p *Pattern) canMatchSubtreeProgramBuf(childPrefix string, current, next st
 	current.add(p.start)
 	p.close(current)
 
-	p.step(current, next, true, 0)
+	if !p.stepBoundary(current, next) {
+		return false
+	}
 	current, next = next, current
-	for _, r := range childPrefix {
-		p.step(current, next, r == p.separator, r)
-		current, next = next, current
-		if current.empty() {
+	sep := p.separator
+	for i := 0; i < len(childPrefix); {
+		var r rune
+		if b := childPrefix[i]; b < utf8.RuneSelf {
+			r = rune(b)
+			i++
+		} else {
+			var size int
+			r, size = utf8.DecodeRuneInString(childPrefix[i:])
+			i += size
+		}
+		var alive bool
+		if r == sep {
+			alive = p.stepBoundary(current, next)
+		} else {
+			alive = p.stepRune(current, next, r)
+		}
+		if !alive {
 			return false
 		}
+		current, next = next, current
 	}
 	for w := range len(current) {
 		if current[w]&p.subtree[w] != 0 {
@@ -171,20 +190,33 @@ func (p *Pattern) canMatchSubtreeProgramBuf(childPrefix string, current, next st
 func computeDFASubtree(d *dfaProgram) []bool {
 	stateCount := len(d.accept)
 	stride := int(d.stride)
-	revSep := make([][]int, stateCount)
-	revNonSep := make([][]int, stateCount)
-	seenTarget := make([]int, stateCount)
+	headSep := make([]int32, stateCount)
+	headNonSep := make([]int32, stateCount)
+	for i := range stateCount {
+		headSep[i] = -1
+		headNonSep[i] = -1
+	}
+	edgePrev := make([]int32, 0, stateCount*2)
+	edgeNext := make([]int32, 0, stateCount*2)
+	seenTarget := make([]int32, stateCount)
 
 	for prev := 1; prev < stateCount; prev++ {
 		row := prev * stride
+		prev32 := int32(prev)
 		if sepTarget := int(d.transitions[row]); sepTarget != 0 {
-			revSep[sepTarget] = append(revSep[sepTarget], prev)
+			idx := int32(len(edgePrev))
+			edgePrev = append(edgePrev, prev32)
+			edgeNext = append(edgeNext, headSep[sepTarget])
+			headSep[sepTarget] = idx
 		}
 		for sym := 1; sym < stride; sym++ {
 			target := int(d.transitions[row+sym])
-			if target != 0 && seenTarget[target] != prev {
-				seenTarget[target] = prev
-				revNonSep[target] = append(revNonSep[target], prev)
+			if target != 0 && seenTarget[target] != prev32 {
+				seenTarget[target] = prev32
+				idx := int32(len(edgePrev))
+				edgePrev = append(edgePrev, prev32)
+				edgeNext = append(edgeNext, headNonSep[target])
+				headNonSep[target] = idx
 			}
 		}
 	}
@@ -193,8 +225,8 @@ func computeDFASubtree(d *dfaProgram) []bool {
 	//   phase 0 = awaiting a non-separator rune (start of rel or right after sep),
 	//   phase 1 = inside a non-empty component (eligible to accept or read sep).
 	vis := make([]bool, 2*stateCount)
-	queue := make([]int, 0, 2*stateCount)
-	enqueue := func(node int) {
+	queue := make([]int32, 0, 2*stateCount)
+	enqueue := func(node int32) {
 		if !vis[node] {
 			vis[node] = true
 			queue = append(queue, node)
@@ -202,19 +234,21 @@ func computeDFASubtree(d *dfaProgram) []bool {
 	}
 	for q := 1; q < stateCount; q++ {
 		if d.accept[q] {
-			enqueue(2*q + 1)
+			enqueue(int32(2*q + 1))
 		}
 	}
 	for head := 0; head < len(queue); head++ {
 		node := queue[head]
 		q, phase := node>>1, node&1
 		if phase == 1 {
-			for _, prev := range revNonSep[q] {
+			for e := headNonSep[q]; e != -1; e = edgeNext[e] {
+				prev := edgePrev[e]
 				enqueue(2*prev + 0)
 				enqueue(2*prev + 1)
 			}
 		} else {
-			for _, prev := range revSep[q] {
+			for e := headSep[q]; e != -1; e = edgeNext[e] {
+				prev := edgePrev[e]
 				enqueue(2*prev + 1)
 			}
 		}
